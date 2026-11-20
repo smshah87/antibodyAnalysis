@@ -366,6 +366,33 @@ def main():
     args = parser.parse_args()
 
     raw_files = sorted(glob.glob(os.path.join(args.input_dir, args.pattern)))
+
+    # Recover images whose raw file was already deleted by an earlier run (see
+    # preprocess.py's keep_raw default) but whose preprocessed output already
+    # exists. Without this, such an image is invisible to the glob above and
+    # silently excluded from this run's Stage 1 entirely -- meaning it never
+    # reaches Stage 2 (pooled GMM fitting) or Stage 3 (positivity calling)
+    # here, even though it's already fully segmented. This matters most after
+    # a run gets interrupted and resumed: everything completed before the
+    # interruption would otherwise contribute nothing to this run's pooled
+    # positivity-calling model or get called at all. The raw path is
+    # synthesized (it doesn't need to exist) so the image flows through the
+    # normal Stage 1 cache-skip path -- preprocess.process_one_image()'s own
+    # missing-raw fallback reuses the existing output instead of failing.
+    known_names = {os.path.splitext(os.path.basename(p))[0] for p in raw_files}
+    recovered = []
+    for entry in sorted(os.scandir(args.input_dir), key=lambda e: e.name):
+        if not entry.is_dir() or entry.name in known_names:
+            continue
+        cells_csv = os.path.join(entry.path, f"MAX_BGSUB_{entry.name}_cells.csv")
+        label_mask = os.path.join(entry.path, f"MAX_BGSUB_{entry.name}_cell_labels.tif")
+        if os.path.exists(cells_csv) and os.path.exists(label_mask):
+            recovered.append(os.path.join(args.input_dir, f"{entry.name}.tif"))
+    if recovered:
+        print(f"Recovered {len(recovered)} already-segmented image(s) whose raw file was deleted by "
+              f"an earlier run -- including them so they're part of this run's pooled positivity calling.")
+        raw_files = sorted(raw_files + recovered)
+
     if not raw_files:
         print(f"No files matching {args.pattern} found in {args.input_dir}")
         return
