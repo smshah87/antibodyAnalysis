@@ -156,6 +156,13 @@ def _load_and_filter(input_dir, filter_channels, filter_calls, value_col=None,
     frames = []
     for p in csv_paths:
         df = pd.read_csv(p)
+        if len(df) == 0:
+            # A position whose cells were all dropped (e.g. entirely granule
+            # debris) still gets a header-only CSV written, carries zero
+            # cells either way, and its empty-dataframe dtype would silently
+            # upcast every numeric column to object once concatenated with
+            # the real data below -- skip it rather than let that happen.
+            continue
         df["_position"] = os.path.basename(os.path.dirname(p))
         frames.append(df)
     all_df = pd.concat(frames, ignore_index=True)
