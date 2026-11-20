@@ -117,12 +117,24 @@ def call_channel_positivity(df, channel, compartment="Cytoplasm", stat="Mean",
               f"excluded by granule masking) -- excluded from GMM fitting, called 'ambiguous'")
 
     x = np.log1p(x_raw[valid]).reshape(-1, 1)
+    proba_pos = np.full(len(df), np.nan)
+    call = np.full(len(df), "ambiguous", dtype=object)
+
+    if x.shape[0] == 0:
+        # Every cell in this image has this compartment fully excluded by
+        # granule masking -- no signal to fit or predict on at all, so the
+        # whole image is 'ambiguous' (same outcome as the partial-NaN case
+        # above, just for 100% of cells instead of some).
+        print(f"  Note: all {len(df)} cell(s) have NaN in '{col}' (compartment fully "
+              f"excluded by granule masking) -- no cells left to call, all 'ambiguous'")
+        stats = {"separation": float("nan"), "threshold_raw": float("nan"), "column_used": col}
+        return proba_pos, call, stats
+
     if gmm is None:
         gmm = GaussianMixture(n_components=2, random_state=0, n_init=10).fit(x)
     order = np.argsort(gmm.means_.flatten())
     neg_idx, pos_idx = order[0], order[1]
 
-    proba_pos = np.full(len(df), np.nan)
     proba_pos[valid] = gmm.predict_proba(x)[:, pos_idx]
 
     m_neg, m_pos = gmm.means_[neg_idx, 0], gmm.means_[pos_idx, 0]
@@ -130,7 +142,6 @@ def call_channel_positivity(df, channel, compartment="Cytoplasm", stat="Mean",
     separation = abs(m_pos - m_neg) / (0.5 * (s_neg + s_pos))
     threshold_raw = float(np.expm1(0.5 * (m_neg + m_pos)))
 
-    call = np.full(len(df), "ambiguous", dtype=object)
     call[valid] = np.select(
         [proba_pos[valid] > pos_thresh, proba_pos[valid] < neg_thresh],
         ["positive", "negative"],
