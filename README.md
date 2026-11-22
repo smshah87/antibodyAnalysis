@@ -544,6 +544,24 @@ threshold is a statistical split of that specific image's own intensity
 distribution, not a validated biological cutoff -- always check the
 separation value and the overlay/histogram images before trusting a result.
 
+**Automatic Dot_Density fallback**: whenever a channel's intensity-based
+separation comes out below 1 (weak/overlapping), `call_and_plot_positivity.py`
+automatically retries that channel on `Cell: Channel N: Dot_Density` instead
+(see `resolve_compartment_stat_with_dot_density_fallback()`), *if* that
+column exists (i.e. `cell_analysis.py` was run with `--puncta_channel` for
+that channel) -- otherwise it just warns and keeps the original intensity
+call. This is a blanket, automatic version of the originally-manual DLL3
+Dot_Density decision below, applied per-channel regardless of marker type.
+**Know the risk before trusting a fallback result**: Dot_Density is only
+biologically meaningful for a genuinely punctate marker -- for a diffuse
+nuclear TF (Olig2/SOX9), puncta detection on non-punctate signal is mostly
+measuring noise, so a fallback reporting separation >= 1 doesn't mean the
+calls got more correct, just that the noise happened to split into two GMM
+components. Both separation values are printed when this triggers, and
+`column_used` in `_separation_summary.csv` tells you which column a given
+channel actually ended up called on -- always check that and the resulting
+overlay for any channel that triggered this fallback.
+
 ### compare_intensity_by_call.py
 
 | Flag | Meaning | Default |

@@ -415,6 +415,59 @@ def count_puncta_per_cell(blobs, label_img, label_ids):
     return counts[label_ids]
 
 
+def compute_dot_density_for_image(image, cell_labels, label_ids, cell_area_um2, channel,
+                                   granule_blob_channel=None, pixel_size_um=None,
+                                   puncta_min_diameter_um=PUNCTA_MIN_DIAMETER_UM,
+                                   puncta_max_diameter_um=PUNCTA_MAX_DIAMETER_UM,
+                                   puncta_log_threshold_rel=PUNCTA_LOG_THRESHOLD_REL,
+                                   granule_blob_min_diameter_um=GRANULE_BLOB_MIN_DIAMETER_UM,
+                                   granule_blob_max_eccentricity=GRANULE_BLOB_MAX_ECCENTRICITY,
+                                   granule_blob_min_solidity=GRANULE_BLOB_MIN_SOLIDITY,
+                                   granule_blob_min_intensity_ratio=GRANULE_BLOB_MIN_INTENSITY_RATIO,
+                                   granule_blob_mask_expansion_px=GRANULE_BLOB_MASK_EXPANSION_PX):
+    """
+    Cell-compartment Dot_Count/Dot_Density for one already-segmented image,
+    reusing its saved whole-cell label mask (cell_labels, e.g. from
+    *_cell_labels.tif) instead of re-segmenting -- the same computation
+    analyze_image() does inline when --puncta_channel is passed at Stage 1,
+    factored out here so it can also be run standalone against an image
+    that's already been segmented (see add_dot_density.py and
+    call_and_plot_positivity.py's automatic weak-separation fallback).
+
+    cell_area_um2: each cell's whole-cell area (label_ids order) -- reuse the
+    'Cell: Area' column already in the CSV rather than recomputing it.
+
+    granule_blob_channel: if given, segment_granule_blobs() is recomputed
+    fresh from the image (deterministic, no segmentation needed) and those
+    pixels are excluded from cell_labels before counting, exactly matching
+    analyze_image()'s cell_labels_clean behavior when the same channel was
+    used as --granule_blob_channel at Stage 1.
+
+    Returns (dot_count, dot_density) arrays, one per label_ids entry.
+    """
+    granule_blob_mask = None
+    if granule_blob_channel is not None:
+        blob_min_area_px = np.pi * (0.5 * granule_blob_min_diameter_um / pixel_size_um) ** 2
+        granule_blob_mask = segment_granule_blobs(
+            image[granule_blob_channel - 1], blob_min_area_px,
+            granule_blob_max_eccentricity, granule_blob_min_solidity,
+            min_intensity_ratio=granule_blob_min_intensity_ratio,
+            mask_expansion_px=granule_blob_mask_expansion_px,
+        )
+    cell_labels_clean = cell_labels if granule_blob_mask is None else np.where(granule_blob_mask, 0, cell_labels)
+
+    puncta_min_diameter_px = puncta_min_diameter_um / pixel_size_um
+    puncta_max_diameter_px = puncta_max_diameter_um / pixel_size_um
+    mask_for_puncta = granule_blob_mask if granule_blob_channel == channel else None
+    blobs = detect_puncta_blobs(
+        image[channel - 1], puncta_min_diameter_px, puncta_max_diameter_px,
+        puncta_log_threshold_rel, granule_blob_mask=mask_for_puncta,
+    )
+    dot_count = count_puncta_per_cell(blobs, cell_labels_clean, label_ids)
+    dot_density = dot_count / np.clip(np.asarray(cell_area_um2, dtype=float), 1e-6, None)
+    return dot_count, dot_density
+
+
 def plot_puncta_overlay(channel_img, blobs, title, out_path):
     """
     Draws each detected punctum (see detect_puncta_blobs()) as an open red

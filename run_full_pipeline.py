@@ -202,6 +202,7 @@ def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path
         granule_flag_percentile=args.granule_flag_percentile,
         granule_drop_threshold=(None if args.no_granule_drop else args.granule_drop_threshold),
         pooled_gmms=pooled_gmms,
+        granule_blob_channel=args.granule_blob_channel,
     )
     print(f"-> All outputs for {name} saved in: {out_folder}")
     return out_folder
@@ -448,7 +449,13 @@ def main():
         pooled_gmms = None
     else:
         cells_csv_paths = [seg_results[p][0] for p in seg_succeeded]
-        pooled_gmms = positivity.fit_pooled_gmms(cells_csv_paths, channels, compartment_by_channel, stat_by_channel)
+        label_mask_paths = [seg_results[p][1] for p in seg_succeeded]
+        image_paths = [seg_results[p][2] for p in seg_succeeded]
+        pooled_gmms = positivity.fit_pooled_gmms(
+            cells_csv_paths, channels, compartment_by_channel, stat_by_channel,
+            label_mask_paths=label_mask_paths, image_paths=image_paths,
+            granule_blob_channel=args.granule_blob_channel,
+        )
 
     # --- Stage 3/3: positivity calling + QC overlays per position (parallelizable) ---
     call_succeeded, call_failed = [], []
