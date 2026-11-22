@@ -139,15 +139,15 @@ def _broadcast(values, n, arg_name):
 
 
 def _load_and_filter(input_dir, filter_channels, filter_calls, value_col=None,
-                      normalize_by_experiment_median=False):
+                      normalize_by_experiment_median=False, normalize_stat="median"):
     """One experiment directory -> filtered per-cell rows tagged with _position.
 
     normalize_by_experiment_median: if True, value_col is divided by ITS OWN
-    median across every cell in this experiment (all calls, computed before
-    the filter_channels restriction below) -- see the module docstring for
-    why median rather than mean (robust to right-skew/outlier cells). Returns
-    the normalizing constant (None if not requested) alongside the usual
-    outputs, so the caller can report it.
+    normalize_stat ("median" or "mean") across every cell in this experiment
+    (all calls, computed before the filter_channels restriction below) --
+    see the module docstring for why median is the default (robust to
+    right-skew/outlier cells). Returns the normalizing constant (None if not
+    requested) alongside the usual outputs, so the caller can report it.
     """
     csv_paths = sorted(glob.glob(os.path.join(input_dir, "**", "*_cells_calls.csv"), recursive=True))
     if not csv_paths:
@@ -173,7 +173,7 @@ def _load_and_filter(input_dir, filter_channels, filter_calls, value_col=None,
         if value_col not in all_df.columns:
             raise KeyError(f"'{value_col}' not found under {input_dir} -- check "
                             f"--value_channel/--value_compartment/--value_stat")
-        norm_const = all_df[value_col].median()
+        norm_const = getattr(all_df[value_col], normalize_stat)()
         all_df[value_col] = all_df[value_col] / norm_const
 
     mask = np.ones(len(all_df), dtype=bool)
@@ -188,7 +188,7 @@ def _load_and_filter(input_dir, filter_channels, filter_calls, value_col=None,
 
 
 def _load_group(dirs, labels, group_label, value_col, filter_channels, filter_calls,
-                 normalize_by_experiment_median=False):
+                 normalize_by_experiment_median=False, normalize_stat="median"):
     """Every experiment directory in one group -> tagged, filtered, concatenated cell rows."""
     if labels is None:
         labels = [os.path.basename(os.path.normpath(d)) for d in dirs]
@@ -204,6 +204,7 @@ def _load_group(dirs, labels, group_label, value_col, filter_channels, filter_ca
         filtered, n_positions, n_before, norm_const = _load_and_filter(
             d, filter_channels, filter_calls, value_col=value_col,
             normalize_by_experiment_median=normalize_by_experiment_median,
+            normalize_stat=normalize_stat,
         )
         if value_col not in filtered.columns:
             raise KeyError(f"'{value_col}' not found for experiment '{exp_label}' ({d}) -- check "
@@ -212,7 +213,7 @@ def _load_group(dirs, labels, group_label, value_col, filter_channels, filter_ca
         filtered["_group"] = group_label
         filtered["_experiment_full"] = f"{group_label}::{exp_label}"
         filtered["_position_full"] = filtered["_experiment_full"] + "::" + filtered["_position"].astype(str)
-        norm_desc = f", normalized by experiment median={norm_const:.2f}" if norm_const is not None else ""
+        norm_desc = f", normalized by experiment {normalize_stat}={norm_const:.2f}" if norm_const is not None else ""
         print(f"  {exp_label}: {n_positions} position file(s), {filter_desc}: "
               f"{len(filtered)}/{n_before} cells{norm_desc}")
         frames.append(filtered)
@@ -223,20 +224,20 @@ def run(group_a_dirs, label_a, group_b_dirs, label_b,
         filter_channels, filter_calls,
         value_channel, value_compartment, value_stat,
         experiment_labels_a=None, experiment_labels_b=None,
-        output_dir=None, normalize_by_experiment_median=False):
+        output_dir=None, normalize_by_experiment_median=False, normalize_stat="median"):
     output_dir = output_dir or group_a_dirs[0]
     os.makedirs(output_dir, exist_ok=True)
 
     filter_calls = _broadcast(filter_calls, len(filter_channels), "filter_calls")
     value_col = f"{value_compartment}: Channel {value_channel}: {value_stat}"
-    value_desc = value_col if not normalize_by_experiment_median else f"{value_col} / experiment median"
+    value_desc = value_col if not normalize_by_experiment_median else f"{value_col} / experiment {normalize_stat}"
 
     print(f"{label_a}:")
     df_a = _load_group(group_a_dirs, experiment_labels_a, label_a, value_col, filter_channels, filter_calls,
-                        normalize_by_experiment_median=normalize_by_experiment_median)
+                        normalize_by_experiment_median=normalize_by_experiment_median, normalize_stat=normalize_stat)
     print(f"{label_b}:")
     df_b = _load_group(group_b_dirs, experiment_labels_b, label_b, value_col, filter_channels, filter_calls,
-                        normalize_by_experiment_median=normalize_by_experiment_median)
+                        normalize_by_experiment_median=normalize_by_experiment_median, normalize_stat=normalize_stat)
 
     df_a = df_a.rename(columns={value_col: "_value"})
     df_b = df_b.rename(columns={value_col: "_value"})
@@ -342,7 +343,7 @@ def run(group_a_dirs, label_a, group_b_dirs, label_b,
 
     safe_val = f"{value_compartment.lower()}_ch{value_channel}_{value_stat.lower()}"
     if normalize_by_experiment_median:
-        safe_val += "_expnorm"
+        safe_val += "_expnorm" if normalize_stat == "median" else f"_expnorm{normalize_stat}"
     experiments_out_name = f"{safe_val}_{label_a}_vs_{label_b}_experiments.png"
     experiments_out_path = os.path.join(output_dir, experiments_out_name)
     plt.savefig(experiments_out_path, dpi=180, bbox_inches="tight")
@@ -432,6 +433,10 @@ def main():
                               "intensity is typically right-skewed. See the module docstring for why "
                               "this beat exposure-time and DAPI-ratio normalization in practice, and "
                               "for when NOT to trust it. Default: off (compare raw --value_stat)")
+    parser.add_argument("--normalize_stat", default="median", choices=["median", "mean"],
+                         help="Which per-experiment statistic --normalize_by_experiment_median divides "
+                              "by (default: median, for the right-skew-robustness reason in the module "
+                              "docstring; mean is available for comparison but not the recommended default)")
     parser.add_argument("--output_dir", default=None,
                          help="Where to save plots (default: first --group_a_dirs entry)")
     args = parser.parse_args()
@@ -441,7 +446,8 @@ def main():
         args.value_channel, args.value_compartment, args.value_stat,
         experiment_labels_a=args.experiment_labels_a, experiment_labels_b=args.experiment_labels_b,
         output_dir=args.output_dir,
-        normalize_by_experiment_median=args.normalize_by_experiment_median)
+        normalize_by_experiment_median=args.normalize_by_experiment_median,
+        normalize_stat=args.normalize_stat)
 
 
 if __name__ == "__main__":
