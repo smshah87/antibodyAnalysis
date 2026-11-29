@@ -66,6 +66,12 @@ Usage:
     # independent of the others, so this can speed up a large batch on a
     # multi-core machine)
     python run_full_pipeline.py --input_dir raw/ --workers 4
+
+    # read raw files from one location but write every output subfolder to a
+    # different one (e.g. raw on a scratch drive, outputs on the shared
+    # drive) -- combine with --keep_raw to also leave the raw files
+    # untouched in --input_dir instead of deleting them after preprocessing
+    python run_full_pipeline.py --input_dir D:/raw/tumor1 --output_dir "E:/histone project/tumor1" --keep_raw
 """
 
 import argparse
@@ -122,7 +128,8 @@ def segment_one_image(raw_tif_path, args):
     Returns (cells_csv_path, label_mask_path, preprocessed_path).
     """
     name = os.path.splitext(os.path.basename(raw_tif_path))[0]
-    out_folder = os.path.join(os.path.dirname(raw_tif_path), name)
+    output_root = args.output_dir if args.output_dir else os.path.dirname(raw_tif_path)
+    out_folder = os.path.join(output_root, name)
     os.makedirs(out_folder, exist_ok=True)
     print(f"\n{'=' * 70}\n{name}\n{'=' * 70}")
 
@@ -211,6 +218,12 @@ def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input_dir", required=True, help="Folder of raw MMStack TIFF files")
+    parser.add_argument("--output_dir", default=None,
+                         help="Folder to write every image's per-image output subfolder into, "
+                              "instead of alongside the raw file in --input_dir. Useful to keep raw "
+                              "files on one drive/location while outputs land on another -- combine "
+                              "with --keep_raw if the raw files should also be left untouched in "
+                              "--input_dir. Default: same as --input_dir (original behavior).")
     parser.add_argument("--pattern", default="*.tif", help="Glob pattern for raw input files")
     parser.add_argument("--channels", type=int, nargs="+", default=None,
                          help="Channel numbers (1-based) to call positivity for, e.g. --channels 1 2 "
@@ -366,6 +379,9 @@ def main():
 
     args = parser.parse_args()
 
+    output_root = args.output_dir if args.output_dir else args.input_dir
+    os.makedirs(output_root, exist_ok=True)
+
     raw_files = sorted(glob.glob(os.path.join(args.input_dir, args.pattern)))
 
     # Recover images whose raw file was already deleted by an earlier run (see
@@ -382,7 +398,7 @@ def main():
     # missing-raw fallback reuses the existing output instead of failing.
     known_names = {os.path.splitext(os.path.basename(p))[0] for p in raw_files}
     recovered = []
-    for entry in sorted(os.scandir(args.input_dir), key=lambda e: e.name):
+    for entry in sorted(os.scandir(output_root), key=lambda e: e.name):
         if not entry.is_dir() or entry.name in known_names:
             continue
         cells_csv = os.path.join(entry.path, f"MAX_BGSUB_{entry.name}_cells.csv")
