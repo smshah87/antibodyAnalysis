@@ -668,7 +668,28 @@ def run(csv_path, image_path, compartment, stat,
     os.makedirs(output_dir, exist_ok=True)
     name = os.path.splitext(os.path.basename(csv_path))[0]
 
-    df = pd.read_csv(csv_path)
+    # cell_analysis.py writes a literally columnless (0-byte) CSV when an image
+    # has zero segmented cells (e.g. an off-tissue/empty field of view) -- see
+    # analyze_image()'s n_cells == 0 early returns. That's a different, earlier
+    # case than cells being dropped later in THIS function (e.g. entirely
+    # granule debris), which already produces a proper header-only CSV and is
+    # handled further below. Here there's no column to even read, so catch it
+    # before touching any column and skip straight to writing empty outputs.
+    try:
+        df = pd.read_csv(csv_path)
+    except pd.errors.EmptyDataError:
+        print(f"{name}: 0 segmented cells in this image -- skipping positivity calling and "
+              f"QC overlays, writing an empty calls/summary CSV instead.")
+        empty_calls = pd.DataFrame(columns=["Cell_ID"])
+        out_csv = os.path.join(output_dir, f"{name}_calls.csv")
+        empty_calls.to_csv(out_csv, index=False)
+        summary_df = pd.DataFrame(columns=["channel", "column_used", "separation",
+                                            "n_positive", "n_ambiguous", "n_negative"])
+        summary_csv = os.path.join(output_dir, f"{name}_separation_summary.csv")
+        summary_df.to_csv(summary_csv, index=False)
+        print(f"-> {out_csv}\n-> {summary_csv}")
+        return empty_calls, summary_df
+
     image = tifffile.imread(image_path)
     if image.ndim != 3:
         raise ValueError(f"Expected a (channel, y, x) image, got shape {image.shape}")
