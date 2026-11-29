@@ -121,6 +121,7 @@ import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 from scipy.stats import mannwhitneyu, ttest_ind
 import statsmodels.formula.api as smf
 
@@ -331,9 +332,21 @@ def run(group_a_dirs, label_a, group_b_dirs, label_b,
     ax1.set_yticklabels([f"{r.label}  (n={r.n} cells, {r.n_positions} pos)" for r in plot_df.itertuples()])
     ax1.set_xlabel(f"log1p({value_desc}) per-experiment mean (+/- 95% CI)", fontsize=10)
     ax1.set_title(f"Per-experiment {value_desc}\n{label_a} vs {label_b}", fontsize=12)
+
+    # Pad x-limits to the actual CI extent (not matplotlib's default autoscale)
+    # so points/whiskers near the edges never get clipped, and use a denser
+    # tick locator so the axis isn't left with only 1-2 ticks.
+    los = [row.mean - 1.96 * (0 if np.isnan(row.se) else row.se) for row in plot_df.itertuples()]
+    his = [row.mean + 1.96 * (0 if np.isnan(row.se) else row.se) for row in plot_df.itertuples()]
+    span = max(his) - min(los)
+    pad = span * 0.15 if span > 0 else max(abs(min(los)), 1e-6) * 0.1
+    ax1.set_xlim(min(los) - pad, max(his) + pad)
+    ax1.xaxis.set_major_locator(mticker.MaxNLocator(nbins=8, steps=[1, 2, 2.5, 5, 10]))
+
     handles = [plt.Line2D([0], [0], marker="o", color=colors[l], linestyle="", markersize=7, label=l)
                for l in (label_a, label_b)]
-    ax1.legend(handles=handles, loc="best", framealpha=0.9)
+    ax1.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0),
+               borderaxespad=0, framealpha=0.9)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     ax1.grid(axis="x", color="#e1e0d9", linewidth=0.8, zorder=0)
