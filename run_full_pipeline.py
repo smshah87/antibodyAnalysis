@@ -178,11 +178,13 @@ def segment_one_image(raw_tif_path, args):
 
 
 def _call_positivity_one_worker(cells_csv_path, label_mask_path, preprocessed_path, args,
-                                 pooled_gmms, channels, compartment_by_channel, stat_by_channel):
+                                 pooled_gmms, channels, compartment_by_channel, stat_by_channel,
+                                 pooled_af_params=None):
     try:
         out_folder = call_positivity_one_image(
             cells_csv_path, label_mask_path, preprocessed_path, args,
             pooled_gmms, channels, compartment_by_channel, stat_by_channel,
+            pooled_af_params=pooled_af_params,
         )
         return cells_csv_path, True, out_folder
     except Exception:
@@ -190,7 +192,8 @@ def _call_positivity_one_worker(cells_csv_path, label_mask_path, preprocessed_pa
 
 
 def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path, args,
-                               pooled_gmms, channels, compartment_by_channel, stat_by_channel):
+                               pooled_gmms, channels, compartment_by_channel, stat_by_channel,
+                               pooled_af_params=None):
     out_folder = os.path.dirname(cells_csv_path)
     name = os.path.splitext(os.path.basename(preprocessed_path))[0]
     print(f"\n--- Positivity calling + QC overlays: {name} ---")
@@ -209,6 +212,7 @@ def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path
         granule_flag_percentile=args.granule_flag_percentile,
         granule_drop_threshold=(None if args.no_granule_drop else args.granule_drop_threshold),
         pooled_gmms=pooled_gmms,
+        pooled_af_params=pooled_af_params,
         granule_blob_channel=args.granule_blob_channel,
     )
     print(f"-> All outputs for {name} saved in: {out_folder}")
@@ -459,19 +463,15 @@ def main():
         sample_preprocessed_path, args.channels, args.compartment, args.dapi_channel, args.autofluor_channel
     )
     stat_by_channel = positivity.resolve_stat_by_channel(args.stat, channels)
-    if args.autofluor_channel is not None:
-        print("--autofluor_channel given -- pooled positivity calling isn't supported together with "
-              "spectral correction yet, so falling back to per-position GMM fitting for this run.")
-        pooled_gmms = None
-    else:
-        cells_csv_paths = [seg_results[p][0] for p in seg_succeeded]
-        label_mask_paths = [seg_results[p][1] for p in seg_succeeded]
-        image_paths = [seg_results[p][2] for p in seg_succeeded]
-        pooled_gmms = positivity.fit_pooled_gmms(
-            cells_csv_paths, channels, compartment_by_channel, stat_by_channel,
-            label_mask_paths=label_mask_paths, image_paths=image_paths,
-            granule_blob_channel=args.granule_blob_channel,
-        )
+    cells_csv_paths = [seg_results[p][0] for p in seg_succeeded]
+    label_mask_paths = [seg_results[p][1] for p in seg_succeeded]
+    image_paths = [seg_results[p][2] for p in seg_succeeded]
+    pooled_gmms, pooled_af_params = positivity.fit_pooled_gmms(
+        cells_csv_paths, channels, compartment_by_channel, stat_by_channel,
+        label_mask_paths=label_mask_paths, image_paths=image_paths,
+        granule_blob_channel=args.granule_blob_channel,
+        autofluor_channel=args.autofluor_channel,
+    )
 
     # --- Stage 3/3: positivity calling + QC overlays per position (parallelizable) ---
     call_succeeded, call_failed = [], []
@@ -481,7 +481,8 @@ def main():
         for cells_csv_path, label_mask_path, preprocessed_path in call_inputs:
             try:
                 call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path, args,
-                                           pooled_gmms, channels, compartment_by_channel, stat_by_channel)
+                                           pooled_gmms, channels, compartment_by_channel, stat_by_channel,
+                                           pooled_af_params=pooled_af_params)
                 call_succeeded.append(cells_csv_path)
             except Exception as e:
                 print(f"\n  FAILED (positivity calling) on {cells_csv_path}: {e}")
@@ -494,7 +495,7 @@ def main():
         ) as pool:
             futures = [
                 pool.submit(_call_positivity_one_worker, c, l, p, args, pooled_gmms, channels,
-                            compartment_by_channel, stat_by_channel)
+                            compartment_by_channel, stat_by_channel, pooled_af_params)
                 for c, l, p in call_inputs
             ]
             for future in concurrent.futures.as_completed(futures):

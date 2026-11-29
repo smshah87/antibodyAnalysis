@@ -262,11 +262,20 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
     return "Cell", "Dot_Density", dd_gmm, dd_separation, True
 
 
-def correct_for_autofluorescence(df, channel, autofluor_channel, compartment, stat):
+def correct_for_autofluorescence(df, channel, autofluor_channel, compartment, stat,
+                                  slope=None, intercept=None):
     """
     Fits target_channel ~ slope * autofluor_channel + intercept across all cells,
     then subtracts the slope*autofluor component (the part of the signal that
     tracks autofluorescence) to get a corrected intensity.
+
+    slope/intercept: pass a pre-fit pair to use a shared correction instead of
+    fitting fresh on just this df's own cells -- see fit_pooled_gmms(), which
+    pools this fit across every position in a batch for the same reason it
+    pools the GMM threshold itself: a sparse marker's bleed-through
+    relationship is noisy to estimate from one position's cells alone. None
+    (default, and always true for standalone call_and_plot_positivity.py
+    usage) fits independently on this df.
 
     Returns (corrected_values, corrected_col_name, diagnostics_dict). Diagnostics
     include the Pearson r so you can judge whether the correction is doing
@@ -280,7 +289,8 @@ def correct_for_autofluorescence(df, channel, autofluor_channel, compartment, st
     x = df[af_col].values.astype(np.float64)
     y = df[col].values.astype(np.float64)
 
-    slope, intercept = np.polyfit(x, y, 1)
+    if slope is None:
+        slope, intercept = np.polyfit(x, y, 1)
     r = np.corrcoef(x, y)[0, 1]
 
     corrected = np.clip(y - slope * x, a_min=0, a_max=None)
@@ -523,7 +533,8 @@ def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, 
 
 
 def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel,
-                     label_mask_paths=None, image_paths=None, granule_blob_channel=None):
+                     label_mask_paths=None, image_paths=None, granule_blob_channel=None,
+                     autofluor_channel=None):
     """
     Fits one shared 2-component GMM per channel, on cells pooled across every
     position's *_cells.csv in csv_paths, for run_full_pipeline.py to reuse
@@ -540,6 +551,17 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     granule_blob_channel: passed through to the on-the-fly computation so it
     excludes the same debris pixels run_full_pipeline.py's --granule_blob_channel
     would have excluded at Stage 1.
+
+    autofluor_channel: 1-based channel number of a dedicated autofluorescence
+    channel, if any. When given, every other channel's spectral correction
+    (see correct_for_autofluorescence()) is ALSO fit once, pooled across
+    every position, instead of independently per position at calling time --
+    the same statistical-power argument for pooling the GMM threshold below
+    applies just as much to the correction's slope/intercept: a sparse
+    marker's bleed-through relationship is noisy to estimate from one
+    position's cells alone. The GMM is then fit on the pooled AF-corrected
+    values rather than the raw ones. None (default) disables AF correction
+    entirely, same as not passing --autofluor_channel.
 
     Why: a 2-component GMM fit independently on just one position's own cells
     assumes that position has enough of its own cells to reveal a real
@@ -572,7 +594,11 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     up the switched (compartment, stat) for every subsequent per-position
     call, with no separate plumbing needed.
 
-    Returns {channel: fitted sklearn GaussianMixture}.
+    Returns ({channel: fitted sklearn GaussianMixture}, {channel: AF-correction
+    diagnostics dict from correct_for_autofluorescence()}) -- the second dict
+    is empty unless autofluor_channel is given. Pass the first straight to
+    run()'s pooled_gmms=; pass the second to its pooled_af_params= so Stage 3
+    reuses the exact same shared slope/intercept instead of refitting.
     """
     if label_mask_paths is not None and len(label_mask_paths) != len(csv_paths):
         raise ValueError("label_mask_paths must be the same length as csv_paths")
@@ -599,6 +625,7 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     )
 
     gmms = {}
+    af_params = {}
     for ch in channels:
         compartment, stat = compartment_by_channel[ch], stat_by_channel[ch]
         col = f"{compartment}: Channel {ch}: {stat}"
@@ -616,20 +643,35 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
             compartment_by_channel[ch] = final_compartment
             stat_by_channel[ch] = final_stat
 
-        gmms[ch] = gmm
         final_col = f"{final_compartment}: Channel {ch}: {final_stat}"
+
+        if autofluor_channel is not None and ch != autofluor_channel:
+            corrected, corrected_col, diag = correct_for_autofluorescence(
+                pooled, ch, autofluor_channel, final_compartment, final_stat
+            )
+            pooled[corrected_col] = corrected
+            gmm, separation = _fit_2comp_gmm(corrected)
+            if gmm is None:
+                raise ValueError(f"No valid cells to fit a pooled AF-corrected GMM for channel {ch}")
+            af_params[ch] = diag
+            final_col = corrected_col
+            print(f"  AF correction (pooled across {len(csv_paths)} position(s)): "
+                  f"{diag['af_col']} -> r={diag['r']:.2f}, slope={diag['slope']:.3f}"
+                  f"  ({'meaningful relationship' if abs(diag['r']) > 0.3 else 'weak/negligible -- correction will barely change values'})")
+
+        gmms[ch] = gmm
         n_nan = pooled[final_col].isna().sum()
         n_valid = len(pooled) - n_nan
         nan_note = f", dropped {n_nan} NaN (fully debris-excluded compartment)" if n_nan else ""
         print(f"Pooled GMM for channel {ch} ({final_col}): fit on {n_valid} cells across "
               f"{len(csv_paths)} position(s){nan_note}, separation={separation:.2f}")
-    return gmms
+    return gmms, af_params
 
 
 def run(csv_path, image_path, compartment, stat,
         output_dir, pos_thresh, neg_thresh, channels=None, dapi_channel=None, autofluor_channel=None,
         granule_flag_percentile=0.9, granule_drop_threshold=0.5, label_mask_path=None, pooled_gmms=None,
-        granule_blob_channel=None):
+        granule_blob_channel=None, pooled_af_params=None):
     """
     granule_blob_channel: only used for the standalone (no pooled_gmms)
     weak-separation fallback -- lets it compute Dot_Density on the fly with
@@ -664,6 +706,14 @@ def run(csv_path, image_path, compartment, stat,
     if a channel has an entry here, its threshold comes from that shared,
     pooled-across-positions model instead of being fit fresh on just this
     position's own cells. See fit_pooled_gmms() for why that matters.
+
+    pooled_af_params: {channel: diagnostics dict} from fit_pooled_gmms(),
+    giving the shared (pooled-across-positions) slope/intercept for that
+    channel's autofluorescence correction. If a channel has an entry here,
+    its AF correction reuses that shared fit instead of fitting fresh on
+    just this position's own cells, and pooled_gmms[channel] (already fit on
+    the correspondingly pooled AF-corrected values) is kept rather than
+    discarded. None/missing-channel falls back to the old per-position fit.
     """
     os.makedirs(output_dir, exist_ok=True)
     name = os.path.splitext(os.path.basename(csv_path))[0]
@@ -804,14 +854,21 @@ def run(csv_path, image_path, compartment, stat,
 
         column_override = None
         if autofluor_channel is not None and ch != autofluor_channel:
+            shared_af = pooled_af_params.get(ch) if pooled_af_params else None
             corrected, corrected_col, diag = correct_for_autofluorescence(
-                df, ch, autofluor_channel, ch_compartment, ch_stat
+                df, ch, autofluor_channel, ch_compartment, ch_stat,
+                slope=(shared_af["slope"] if shared_af else None),
+                intercept=(shared_af["intercept"] if shared_af else None),
             )
             df[corrected_col] = corrected
             column_override = corrected_col
-            pre_fit_gmm = None  # fit above was on the uncorrected column -- refit on the AF-corrected one
+            if shared_af is None:
+                pre_fit_gmm = None  # fit above was on the uncorrected column -- refit on the AF-corrected one
+            # else: pre_fit_gmm already came pre-fit (see fit_pooled_gmms()) on pooled
+            # values corrected with this SAME shared slope/intercept -- keep using it.
             print(f"  AF correction: {diag['af_col']} -> r={diag['r']:.2f}, slope={diag['slope']:.3f}"
-                  f"  ({'meaningful relationship' if abs(diag['r']) > 0.3 else 'weak/negligible -- correction will barely change values'})")
+                  f"  ({'meaningful relationship' if abs(diag['r']) > 0.3 else 'weak/negligible -- correction will barely change values'}"
+                  f"{', pooled across the whole batch' if shared_af else ''})")
 
         proba_pos, call, stats = call_channel_positivity(
             df, ch, compartment=ch_compartment, stat=ch_stat,
