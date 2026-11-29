@@ -380,6 +380,15 @@ def main():
                          help="CPU threads each worker process may use (default: cpu_count // --workers, "
                               "floor 1). Only relevant when --workers > 1; tune this down if workers are "
                               "still competing for CPU, or up if --workers is small relative to core count.")
+    parser.add_argument("--max_tasks_per_worker", type=int, default=25,
+                         help="Recycle (kill and respawn) each worker process after it has handled this "
+                              "many images, instead of reusing the same worker process for the entire "
+                              "batch. Segmentation and QC-overlay plotting (matplotlib/Cellpose/PyTorch) "
+                              "hold onto some memory per image that isn't fully released, so a long-lived "
+                              "worker's memory footprint creeps up over hundreds of images and can "
+                              "eventually fail with an out-of-memory error mid-batch -- periodic recycling "
+                              "bounds that growth. Lower this if --workers * memory-per-worker is still too "
+                              "much for this machine; only relevant when --workers > 1 (default %(default)s)")
 
     args = parser.parse_args()
 
@@ -435,9 +444,11 @@ def main():
                 traceback.print_exc()
                 seg_failed.append(raw_tif_path)
     else:
-        print(f"Segmenting with {args.workers} parallel workers ({n_threads} threads each)...")
+        print(f"Segmenting with {args.workers} parallel workers ({n_threads} threads each, "
+              f"recycled every {args.max_tasks_per_worker} images)...")
         with concurrent.futures.ProcessPoolExecutor(
-            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,)
+            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
+            max_tasks_per_child=args.max_tasks_per_worker,
         ) as pool:
             futures = [pool.submit(_segment_one_image_worker, p, args) for p in raw_files]
             for future in concurrent.futures.as_completed(futures):
@@ -489,9 +500,11 @@ def main():
                 traceback.print_exc()
                 call_failed.append(cells_csv_path)
     else:
-        print(f"\nCalling positivity with {args.workers} parallel workers...")
+        print(f"\nCalling positivity with {args.workers} parallel workers "
+              f"(recycled every {args.max_tasks_per_worker} images)...")
         with concurrent.futures.ProcessPoolExecutor(
-            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,)
+            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
+            max_tasks_per_child=args.max_tasks_per_worker,
         ) as pool:
             futures = [
                 pool.submit(_call_positivity_one_worker, c, l, p, args, pooled_gmms, channels,

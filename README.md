@@ -244,6 +244,7 @@ channel-count limit anywhere in the pipeline.
 | `--pattern` | Glob pattern for raw input files | `*.tif` |
 | `--workers` | Number of images to process in parallel (see "Batches can run in parallel" above) | 1 (sequential) |
 | `--threads_per_worker` | CPU threads each worker process may use when `--workers > 1` | `cpu_count // --workers` |
+| `--max_tasks_per_worker` | Recycle each worker process after it has handled this many images, instead of reusing the same one for the whole batch -- segmentation/plotting hold onto some memory per image that isn't fully released, so a long-lived worker's footprint creeps up over hundreds of images and can eventually hit an out-of-memory error mid-batch. Only relevant when `--workers > 1` | 25 |
 
 The remaining `run_full_pipeline.py` flags are the union of the three
 individual scripts' flags below, applied per-image as it chains them
