@@ -79,7 +79,7 @@ CALL_COLORS = {"positive": (0.2, 1.0, 0.2), "negative": (1.0, 0.2, 0.2), "ambigu
 
 # Separation below which a channel automatically retries on Cell: Dot_Density
 # instead -- see resolve_compartment_stat_with_dot_density_fallback().
-DOT_DENSITY_FALLBACK_THRESHOLD = 1.0
+DOT_DENSITY_FALLBACK_THRESHOLD = 1.2
 
 
 def call_channel_positivity(df, channel, compartment="Cytoplasm", stat="Mean",
