@@ -242,9 +242,9 @@ channel-count limit anywhere in the pipeline.
 | `--resegment` | Force segmentation to re-run for every image even if cached `*_cells.csv` / `*_cell_labels.tif` already exist (see auto-detected table above). Needed after changing `--cell_expansion_px`, `--segmentation_method`, `--min_nucleus_area_um2`, `--granule_blob_channel` and its related flags, `--dapi_channel`, or `--diameter` -- those change segmentation but a stale cache won't otherwise know to invalidate itself | off (reuse existing) |
 | `--output_dir` | Write every image's per-image output subfolder here instead of alongside the raw file in `--input_dir` -- e.g. raw files on one drive, outputs on another. Combine with `--keep_raw` to also leave the raw files untouched in `--input_dir` | same as `--input_dir` |
 | `--pattern` | Glob pattern for raw input files | `*.tif` |
-| `--workers` | Number of images to process in parallel (see "Batches can run in parallel" above) | 1 (sequential) |
+| `--workers` | Number of images to process in parallel (see "Batches can run in parallel" above). Even the default of 1 runs in its own (recycled) worker process rather than this script's own process, so `--max_tasks_per_worker` recycling always applies | 1 |
 | `--threads_per_worker` | CPU threads each worker process may use when `--workers > 1` | `cpu_count // --workers` |
-| `--max_tasks_per_worker` | Recycle each worker process after it has handled this many images, instead of reusing the same one for the whole batch -- segmentation/plotting hold onto some memory per image that isn't fully released, so a long-lived worker's footprint creeps up over hundreds of images and can eventually hit an out-of-memory error mid-batch. Only relevant when `--workers > 1` | 25 |
+| `--max_tasks_per_worker` | Recycle each worker process after it has handled this many images, instead of reusing the same one for the whole batch -- segmentation/plotting hold onto some memory per image that isn't fully released, so a long-lived worker's footprint creeps up over hundreds of images and can eventually hit an out-of-memory error mid-batch. Applies regardless of `--workers`, including the default of 1 | 25 |
 
 The remaining `run_full_pipeline.py` flags are the union of the three
 individual scripts' flags below, applied per-image as it chains them

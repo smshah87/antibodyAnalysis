@@ -434,31 +434,29 @@ def main():
     seg_results = {}  # raw_tif_path -> (cells_csv_path, label_mask_path, preprocessed_path)
     seg_succeeded, seg_failed = [], []
 
-    if args.workers <= 1:
-        for raw_tif_path in raw_files:
-            try:
-                seg_results[raw_tif_path] = segment_one_image(raw_tif_path, args)
+    # Always go through ProcessPoolExecutor, even for --workers 1 (the default) --
+    # a single still-recycled worker process, not this main process running the
+    # loop in-process. Segmentation (Cellpose/StarDist/PyTorch) and matplotlib
+    # overlay plotting hold onto some memory per image that isn't fully released,
+    # so without recycling, a large batch in one long-lived process can
+    # eventually fail an allocation outright (seen in practice on a ~650-image
+    # single-worker run) well before it'd run out of memory from live data alone.
+    # max_tasks_per_child bounds that growth regardless of worker count.
+    print(f"Segmenting with {args.workers} worker(s) ({n_threads} threads each, "
+          f"recycled every {args.max_tasks_per_worker} images)...")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
+        max_tasks_per_child=args.max_tasks_per_worker,
+    ) as pool:
+        futures = [pool.submit(_segment_one_image_worker, p, args) for p in raw_files]
+        for future in concurrent.futures.as_completed(futures):
+            raw_tif_path, ok, result = future.result()
+            if ok:
+                seg_results[raw_tif_path] = result
                 seg_succeeded.append(raw_tif_path)
-            except Exception as e:
-                print(f"\n  FAILED (segmentation) on {raw_tif_path}: {e}")
-                traceback.print_exc()
+            else:
+                print(f"\n  FAILED (segmentation) on {raw_tif_path}: {result}")
                 seg_failed.append(raw_tif_path)
-    else:
-        print(f"Segmenting with {args.workers} parallel workers ({n_threads} threads each, "
-              f"recycled every {args.max_tasks_per_worker} images)...")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
-            max_tasks_per_child=args.max_tasks_per_worker,
-        ) as pool:
-            futures = [pool.submit(_segment_one_image_worker, p, args) for p in raw_files]
-            for future in concurrent.futures.as_completed(futures):
-                raw_tif_path, ok, result = future.result()
-                if ok:
-                    seg_results[raw_tif_path] = result
-                    seg_succeeded.append(raw_tif_path)
-                else:
-                    print(f"\n  FAILED (segmentation) on {raw_tif_path}: {result}")
-                    seg_failed.append(raw_tif_path)
 
     if not seg_succeeded:
         print("\nNo images segmented successfully -- nothing to call positivity on.")
@@ -488,36 +486,26 @@ def main():
     call_succeeded, call_failed = [], []
     call_inputs = [seg_results[p] for p in seg_succeeded]
 
-    if args.workers <= 1:
-        for cells_csv_path, label_mask_path, preprocessed_path in call_inputs:
-            try:
-                call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path, args,
-                                           pooled_gmms, channels, compartment_by_channel, stat_by_channel,
-                                           pooled_af_params=pooled_af_params)
+    # Same reasoning as Stage 1/3 above: always go through the (possibly
+    # single-worker) recycled pool rather than looping in this process.
+    print(f"\nCalling positivity with {args.workers} worker(s) "
+          f"(recycled every {args.max_tasks_per_worker} images)...")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
+        max_tasks_per_child=args.max_tasks_per_worker,
+    ) as pool:
+        futures = [
+            pool.submit(_call_positivity_one_worker, c, l, p, args, pooled_gmms, channels,
+                        compartment_by_channel, stat_by_channel, pooled_af_params)
+            for c, l, p in call_inputs
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            cells_csv_path, ok, result = future.result()
+            if ok:
                 call_succeeded.append(cells_csv_path)
-            except Exception as e:
-                print(f"\n  FAILED (positivity calling) on {cells_csv_path}: {e}")
-                traceback.print_exc()
+            else:
+                print(f"\n  FAILED (positivity calling) on {cells_csv_path}: {result}")
                 call_failed.append(cells_csv_path)
-    else:
-        print(f"\nCalling positivity with {args.workers} parallel workers "
-              f"(recycled every {args.max_tasks_per_worker} images)...")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=args.workers, initializer=_limit_threads, initargs=(n_threads,),
-            max_tasks_per_child=args.max_tasks_per_worker,
-        ) as pool:
-            futures = [
-                pool.submit(_call_positivity_one_worker, c, l, p, args, pooled_gmms, channels,
-                            compartment_by_channel, stat_by_channel, pooled_af_params)
-                for c, l, p in call_inputs
-            ]
-            for future in concurrent.futures.as_completed(futures):
-                cells_csv_path, ok, result = future.result()
-                if ok:
-                    call_succeeded.append(cells_csv_path)
-                else:
-                    print(f"\n  FAILED (positivity calling) on {cells_csv_path}: {result}")
-                    call_failed.append(cells_csv_path)
 
     print(f"\n{'=' * 70}\nDone. {len(call_succeeded)}/{len(raw_files)} images fully processed "
           f"({len(seg_succeeded)}/{len(raw_files)} segmented successfully).")
