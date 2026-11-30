@@ -44,6 +44,7 @@ Usage (batch over a folder):
 
 import argparse
 import glob
+import itertools
 import os
 
 import numpy as np
@@ -468,6 +469,65 @@ def compute_dot_density_for_image(image, cell_labels, label_ids, cell_area_um2, 
     return dot_count, dot_density
 
 
+def compute_max_pairwise_channel_corr(image, cell_labels, label_ids, dapi_channel_index, min_pixels=10):
+    """
+    Per-cell feature for detecting red-blood-cell/debris contamination (see
+    call_and_plot_positivity.compute_rbc_burden(), which turns this into a
+    drop decision) -- NOT a positivity-calling input itself.
+
+    For each cell, computes the Pearson correlation between every pair of
+    non-DAPI channels' pixel values, restricted to that cell's own whole-cell
+    footprint, and keeps the MAXIMUM absolute correlation across all pairs.
+
+    Why this flags RBCs/debris: a real antibody signal is specific to its own
+    channel, so two independently-stained markers (e.g. a nuclear mark and a
+    membrane mark) have no reason to track each other pixel-for-pixel within
+    one cell. Non-specific signal (RBC autofluorescence, antibody pooling on
+    debris) usually paints several channels at once from the same underlying
+    source, so those pixels rise and fall together almost perfectly in every
+    channel it touches. Taking the max rather than the mean across channel
+    pairs matters once there are 3+ non-DAPI channels: a genuinely independent
+    marker (e.g. a lineage marker uninvolved in the artifact) would otherwise
+    dilute the one suspiciously-tied pair toward an unremarkable average,
+    masking exactly the signal this is meant to catch.
+
+    min_pixels: cells with fewer whole-cell pixels than this get NaN (too few
+    pixels for a meaningful per-cell correlation) -- matches the same
+    "too small to trust" reasoning used elsewhere for tiny segmented objects.
+
+    Returns an array, one value per label_ids entry (NaN if the image has
+    fewer than 2 non-DAPI channels, or a given cell was too small).
+    """
+    n_channels = image.shape[0]
+    non_dapi_channels = [c for c in range(n_channels) if c != dapi_channel_index]
+    if len(non_dapi_channels) < 2:
+        return np.full(len(label_ids), np.nan)
+    channel_pairs = list(itertools.combinations(non_dapi_channels, 2))
+
+    slices = ndimage.find_objects(cell_labels)
+    out = np.full(len(label_ids), np.nan)
+    for i, lid in enumerate(label_ids):
+        sl = slices[lid - 1] if lid - 1 < len(slices) else None
+        if sl is None:
+            continue
+        local_mask = cell_labels[sl] == lid
+        if local_mask.sum() < min_pixels:
+            continue
+        best, found_any = -1.0, False
+        for ca, cb in channel_pairs:
+            va = image[ca][sl][local_mask].astype(np.float64)
+            vb = image[cb][sl][local_mask].astype(np.float64)
+            if va.std() < 1e-9 or vb.std() < 1e-9:
+                continue  # flat patch (e.g. saturated or all-zero) -- correlation undefined
+            r = abs(np.corrcoef(va, vb)[0, 1])
+            found_any = True
+            if r > best:
+                best = r
+        if found_any:
+            out[i] = best
+    return out
+
+
 def plot_puncta_overlay(channel_img, blobs, title, out_path):
     """
     Draws each detected punctum (see detect_puncta_blobs()) as an open red
@@ -580,6 +640,13 @@ def analyze_image(image, pixel_size_um, cell_expansion_px=CELL_EXPANSION_PX,
     image: (C, Y, X) array, background-subtracted MIP (output of preprocess.py)
     dapi_channel: 1-based channel number (same convention as --channels elsewhere);
     None = last channel of the image (DAPI is almost always acquired last).
+
+    Always also computes `Max_Crosschannel_Pixel_Corr` per cell (see
+    compute_max_pairwise_channel_corr()) -- a red-blood-cell/debris detection
+    input, not a positivity-calling one. call_and_plot_positivity.py's
+    compute_rbc_burden() combines it with this same DataFrame's DAPI mean and
+    Cell: Area, pooled across a whole batch, to drop that contamination
+    before positivity calling by default.
 
     granule_blob_channel: 1-based channel number to detect solid debris blobs
     in (see segment_granule_blobs()) -- None disables this (default). Pick a
@@ -754,6 +821,16 @@ def analyze_image(image, pixel_size_um, cell_expansion_px=CELL_EXPANSION_PX,
         data.update(compute_compartment_stats(channel_img, nucleus_labels_clean, label_ids, "Nucleus", c))
         data.update(compute_compartment_stats(channel_img, cytoplasm_labels_clean, label_ids, "Cytoplasm", c))
         data.update(compute_compartment_stats(channel_img, cell_labels_clean, label_ids, "Cell", c))
+
+    # RBC/debris-detection input -- see compute_max_pairwise_channel_corr() and
+    # call_and_plot_positivity.compute_rbc_burden(), which combines this with
+    # the DAPI mean and Cell: Area already computed above. Always computed
+    # (cheap relative to segmentation/the per-channel stats above); whether
+    # it ends up excluding any cells is decided later, pooled across the
+    # whole batch.
+    data["Max_Crosschannel_Pixel_Corr"] = compute_max_pairwise_channel_corr(
+        image, cell_labels_clean, label_ids, dapi_channel_index
+    )
 
     return pd.DataFrame(data), nucleus_labels, cell_labels, granule_blob_mask, puncta_blobs
 

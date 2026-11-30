@@ -504,6 +504,28 @@ direct and portable signal.
 | `--granule_flag_percentile` | Percentile of granule burden above which a cell gets **flagged** in the `granule_burden` / `high_granule_burden` columns (manual review, not excluded) | 0.9 (top 10%) |
 | `--granule_drop_threshold` | Cells with `granule_burden` **above** this are **dropped entirely** -- excluded from positivity calling, overlays, and the output CSV, not just flagged. Number dropped is printed. This is a separate, harsher cut than `--granule_flag_percentile` above (an absolute cutoff vs. a relative top-N%) | 0.5 |
 | `--no_granule_drop` | Disable dropping -- still compute and flag `granule_burden`/`high_granule_burden`, just don't remove any cells | off |
+| `--no_rbc_drop` | Disable automatic red-blood-cell/debris exclusion (see below) -- still computes and keeps `rbc_call`/`rbc_probability` for review, just doesn't remove any cells, including from the pooled marker-channel GMM fits | off (drops by default) |
+
+**Automatic red-blood-cell/debris exclusion (on by default)**: a nuclear
+segmenter can pick up RBCs (and similar debris) as if they were real cells --
+they carry no true nucleus (weak DAPI), are small and uniformly sized
+compared to real nuclei, and non-specific signal (RBC autofluorescence,
+antibody pooling) tends to paint several marker channels together almost
+pixel-for-pixel, unlike two independently-stained markers. `compute_rbc_burden()`
+combines all three signals (DAPI mean, `Cell: Area`, and `Max_Crosschannel_Pixel_Corr`
+from `cell_analysis.py` -- see `compute_max_pairwise_channel_corr()`) into one
+composite score and fits a 2-component GMM on it, pooled across the whole
+batch for the same reason `fit_pooled_gmms()` pools marker channels: the
+contaminated fraction varies a lot field to field (one position can be ~90%
+RBCs, the next clean), so one position's own cells aren't a reliable sample
+size to fit this on alone. Cells confidently called `rbc` are dropped
+**before** the marker-channel GMMs are fit, not after -- unlike granule-burden
+dropping (whose "negligible effect on the pooled fit" doesn't hold here),
+leaving RBCs in would shift a channel's threshold for every position sharing
+that pool, not just the contaminated ones. Requires `Max_Crosschannel_Pixel_Corr`
+in the CSV; data processed before this feature existed can get it retrofitted
+without re-segmenting via `add_rbc_score.py` (same idea as `add_dot_density.py`
+for Dot_Density), then just re-run Stage 2/3.
 
 **Granule burden flagging always runs**, but the signal it's based on
 falls back through three tiers depending on what's available, printed so

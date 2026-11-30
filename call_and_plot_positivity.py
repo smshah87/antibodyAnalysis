@@ -334,6 +334,198 @@ def compute_granule_burden_from_area_column(df, area_col, flag_percentile=0.9):
     return burden, flag, threshold
 
 
+# Columns compute_rbc_burden()'s composite score is built from -- a low DAPI
+# mean, a small Cell: Area, and a high Max_Crosschannel_Pixel_Corr (see
+# cell_analysis.compute_max_pairwise_channel_corr()) together flag red blood
+# cells/debris that a nuclear segmenter still picked up as a "cell": RBCs
+# carry no real nucleus (weak DAPI), are small and size-uniform compared to
+# real nuclei, and their non-specific signal paints multiple marker channels
+# together almost pixel-for-pixel, unlike two independently-stained markers.
+RBC_BURDEN_COLUMNS = ("dapi", "area", "corr")
+
+
+def _rbc_composite_z(df, dapi_col, area_col="Cell: Area", corr_col="Max_Crosschannel_Pixel_Corr",
+                      norm=None):
+    """
+    Builds the composite RBC-likeness score compute_rbc_burden() fits a GMM
+    on: the mean of three z-scored per-cell signals -- dim DAPI, small area,
+    and high cross-channel pixel correlation -- each pushed the same
+    direction (higher = more RBC-like). Percentile ranks don't work here
+    (they're uniform by construction regardless of how lopsided the real
+    split is, which breaks badly on a field that's mostly contamination);
+    z-scoring against a pooled mean/std and then fitting a GMM lets the data
+    itself decide how large each group actually is.
+
+    norm: optional {col: (mean, std)} to reuse (e.g. from the pooled batch)
+    instead of computing fresh from `df` -- pass this when scoring one
+    position against a model already fit on the whole batch, so a single
+    small/skewed position can't shift its own normalization. None (default)
+    computes mean/std from `df` itself (used when pooling across the batch
+    in the first place).
+
+    Returns (composite_z: pd.Series, norm: {col: (mean, std)} actually used,
+    valid: boolean mask of rows with all three inputs present).
+    """
+    raw = {
+        "dapi": -df[dapi_col].astype(float),
+        "area": -df[area_col].astype(float),
+        "corr": df[corr_col].astype(float),
+    }
+    valid = np.ones(len(df), dtype=bool)
+    for col in RBC_BURDEN_COLUMNS:
+        valid &= raw[col].notna().values
+
+    used_norm = {}
+    z_parts = []
+    for col in RBC_BURDEN_COLUMNS:
+        mean, std = norm[col] if norm is not None else (raw[col][valid].mean(), raw[col][valid].std())
+        used_norm[col] = (mean, std)
+        std_safe = std if std > 1e-9 else 1.0
+        z_parts.append((raw[col] - mean) / std_safe)
+    composite_z = sum(z_parts) / len(z_parts)
+    return composite_z, used_norm, valid
+
+
+def compute_rbc_burden(df, dapi_channel, dapi_compartment="Nucleus", area_col="Cell: Area",
+                        corr_col="Max_Crosschannel_Pixel_Corr", pos_thresh=0.8, neg_thresh=0.2,
+                        norm=None, gmm=None):
+    """
+    Fits (or reuses) a 2-component GMM on the composite RBC-likeness score
+    from _rbc_composite_z() and calls each cell 'rbc' / 'real' / 'ambiguous'
+    at the same pos_thresh/neg_thresh convention used for marker-channel
+    positivity calling. Intended to be called POOLED across a whole batch
+    (see fit_pooled_rbc_model()) -- RBC contamination is a field-level/tumor-
+    level phenomenon whose fraction varies a lot position to position (one
+    field can be ~90% contaminated, the next clean), so pooling gives one
+    stable model instead of a separate, noisier guess per position -- the
+    same reasoning fit_pooled_gmms() already applies to sparse markers.
+
+    gmm/norm: pass a previously-fit GMM and normalization (from
+    fit_pooled_rbc_model()) to classify a single position against the
+    pooled model instead of fitting fresh here. Fits fresh on `df` itself if
+    both are None (standalone/no-pooling fallback -- only as reliable as
+    this one position's own cell count; prefer the pooled path).
+
+    Returns (call: array of 'rbc'/'real'/'ambiguous'/'' [unscored], p_rbc:
+    array of probabilities, gmm, norm, separation). separation is NaN and
+    gmm is None if corr_col isn't in df at all (older *_cells.csv predating
+    this feature -- see add_rbc_score.py) or there weren't enough valid
+    cells to fit.
+    """
+    dapi_col = f"{dapi_compartment}: Channel {dapi_channel}: Mean"
+    call = np.full(len(df), "", dtype=object)
+    p_rbc = np.full(len(df), np.nan)
+
+    if corr_col not in df.columns or dapi_col not in df.columns:
+        return call, p_rbc, None, norm, float("nan")
+
+    composite_z, used_norm, valid = _rbc_composite_z(df, dapi_col, area_col, corr_col, norm=norm)
+    if valid.sum() < 2:
+        return call, p_rbc, None, used_norm, float("nan")
+
+    x = composite_z[valid].values.reshape(-1, 1)
+    if gmm is None:
+        gmm = GaussianMixture(n_components=2, random_state=0, n_init=10).fit(x)
+
+    order = np.argsort(gmm.means_.flatten())
+    real_idx, rbc_idx = order[0], order[1]  # higher composite_z = more RBC-like
+    m_real, m_rbc = gmm.means_[real_idx, 0], gmm.means_[rbc_idx, 0]
+    s_real, s_rbc = np.sqrt(gmm.covariances_[real_idx, 0, 0]), np.sqrt(gmm.covariances_[rbc_idx, 0, 0])
+    separation = abs(m_rbc - m_real) / (0.5 * (s_real + s_rbc))
+
+    probs = gmm.predict_proba(x)
+    p_rbc_valid = probs[:, rbc_idx]
+    p_rbc[valid] = p_rbc_valid
+    call[valid] = np.select(
+        [p_rbc_valid > pos_thresh, p_rbc_valid < neg_thresh],
+        ["rbc", "real"],
+        default="ambiguous",
+    )
+    return call, p_rbc, gmm, used_norm, separation
+
+
+def fit_pooled_rbc_model(csv_paths, dapi_channel, dapi_compartment="Nucleus",
+                          area_col="Cell: Area", corr_col="Max_Crosschannel_Pixel_Corr",
+                          pos_thresh=0.8, neg_thresh=0.2):
+    """
+    Pools cells across every position's *_cells.csv in csv_paths and fits
+    the RBC-burden GMM once on the whole batch -- see compute_rbc_burden()
+    for why pooling matters here. Returns a dict {"gmm", "norm", "separation",
+    "dapi_channel", "dapi_compartment", "area_col", "corr_col", "pos_thresh",
+    "neg_thresh"} ready to pass as drop_rbc_cells()'s model= (and therefore
+    run()'s pooled_rbc_model=), or None if corr_col isn't present in this
+    batch at all (every position predates this feature -- see
+    add_rbc_score.py to retrofit it without a full re-segmentation).
+    """
+    frames = []
+    for p in csv_paths:
+        try:
+            frame = pd.read_csv(p)
+        except Exception as e:
+            print(f"  Skipping {p} while pooling for RBC-burden fitting: {e}")
+            continue
+        if len(frame):
+            frames.append(frame)
+    if not frames:
+        return None
+    pooled = pd.concat(frames, ignore_index=True)
+    if corr_col not in pooled.columns:
+        print(f"  '{corr_col}' not found -- these *_cells.csv predate RBC-burden detection "
+              f"(see add_rbc_score.py to retrofit it without re-segmenting). Skipping RBC exclusion.")
+        return None
+
+    _, _, gmm, norm, separation = compute_rbc_burden(
+        pooled, dapi_channel, dapi_compartment, area_col, corr_col, pos_thresh, neg_thresh,
+    )
+    if gmm is None:
+        print("  Not enough valid cells to fit an RBC-burden model -- skipping RBC exclusion.")
+        return None
+
+    n_rbc = (compute_rbc_burden(pooled, dapi_channel, dapi_compartment, area_col, corr_col,
+                                 pos_thresh, neg_thresh, norm=norm, gmm=gmm)[0] == "rbc").sum()
+    print(f"  Pooled RBC-burden model (across {len(csv_paths)} position(s), {len(pooled)} cells): "
+          f"separation={separation:.2f}, {n_rbc}/{len(pooled)} cells called 'rbc' "
+          f"({100 * n_rbc / len(pooled):.1f}%)")
+    return {
+        "gmm": gmm, "norm": norm, "separation": separation,
+        "dapi_channel": dapi_channel, "dapi_compartment": dapi_compartment,
+        "area_col": area_col, "corr_col": corr_col,
+        "pos_thresh": pos_thresh, "neg_thresh": neg_thresh,
+    }
+
+
+def drop_rbc_cells(df, model, drop=True):
+    """
+    Classifies df's cells against a pooled RBC-burden model (from
+    fit_pooled_rbc_model(); None skips this entirely, e.g. older data
+    without Max_Crosschannel_Pixel_Corr) and, if drop (default True -- this
+    runs by default, not opt-in), removes rows confidently called 'rbc'.
+    Cells called 'ambiguous' are kept either way, same spirit as marker-
+    channel calling's ambiguous zone -- only a confident call acts on
+    anything. Always adds 'rbc_probability'/'rbc_call' columns when a model
+    is available, even if drop is False, so the calls are visible in the
+    saved CSV for review.
+
+    Returns (df, n_dropped).
+    """
+    if model is None:
+        return df, 0
+    call, p_rbc, _, _, _ = compute_rbc_burden(
+        df, model["dapi_channel"], model["dapi_compartment"], model["area_col"], model["corr_col"],
+        model["pos_thresh"], model["neg_thresh"], norm=model["norm"], gmm=model["gmm"],
+    )
+    df = df.copy()
+    df["rbc_probability"] = p_rbc
+    df["rbc_call"] = call
+    if not drop:
+        return df, 0
+    is_rbc = call == "rbc"
+    n_dropped = int(is_rbc.sum())
+    if n_dropped:
+        df = df.loc[~is_rbc].reset_index(drop=True)
+    return df, n_dropped
+
+
 def plot_overlay(image, ch_index, df, call_col, title, out_path,
                   label_mask=None, id_col="Cell_ID", x_col=None, y_col=None):
     """
@@ -534,12 +726,25 @@ def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, 
 
 def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel,
                      label_mask_paths=None, image_paths=None, granule_blob_channel=None,
-                     autofluor_channel=None):
+                     autofluor_channel=None, dapi_channel=None, rbc_drop=True):
     """
     Fits one shared 2-component GMM per channel, on cells pooled across every
     position's *_cells.csv in csv_paths, for run_full_pipeline.py to reuse
     across all of a folder's positions via call_channel_positivity()'s `gmm`
     param.
+
+    dapi_channel/rbc_drop: before any of the per-channel fitting below, pools
+    an RBC-burden model (see fit_pooled_rbc_model()) and -- when rbc_drop is
+    true, the default -- drops cells it confidently calls 'rbc' from the
+    pooled population these channel GMMs are fit on. This has to happen
+    FIRST, not as a post-hoc filter like compute_granule_burden()'s (whose
+    own "negligible effect" reasoning doesn't hold here -- RBC contamination
+    can be the majority of a field, not under 1%): fitting a marker's pooled
+    GMM on a population still full of RBC-driven false "positive" cells
+    would shift that channel's threshold for every position sharing this
+    pool, not just the contaminated ones. dapi_channel=None (e.g. an older
+    call site that hasn't been updated) skips RBC exclusion entirely rather
+    than guessing which channel is DAPI.
 
     label_mask_paths/image_paths: optional lists, same length/order as
     csv_paths -- each position's *_cell_labels.tif and preprocessed
@@ -595,10 +800,12 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     call, with no separate plumbing needed.
 
     Returns ({channel: fitted sklearn GaussianMixture}, {channel: AF-correction
-    diagnostics dict from correct_for_autofluorescence()}) -- the second dict
-    is empty unless autofluor_channel is given. Pass the first straight to
-    run()'s pooled_gmms=; pass the second to its pooled_af_params= so Stage 3
-    reuses the exact same shared slope/intercept instead of refitting.
+    diagnostics dict from correct_for_autofluorescence()}, pooled_rbc_model).
+    The second dict is empty unless autofluor_channel is given. pooled_rbc_model
+    is fit_pooled_rbc_model()'s return (or None -- see above). Pass the first
+    straight to run()'s pooled_gmms=; the second to its pooled_af_params=; the
+    third to its pooled_rbc_model= -- so Stage 3 reuses the exact same shared
+    fits instead of refitting per position.
     """
     if label_mask_paths is not None and len(label_mask_paths) != len(csv_paths):
         raise ValueError("label_mask_paths must be the same length as csv_paths")
@@ -619,6 +826,13 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     if not frames:
         raise ValueError("No readable *_cells.csv files to pool for GMM fitting")
     pooled = pd.concat(frames, ignore_index=True)
+
+    pooled_rbc_model = fit_pooled_rbc_model(kept_csv_paths, dapi_channel) if dapi_channel is not None else None
+    if pooled_rbc_model is not None:
+        pooled, n_dropped = drop_rbc_cells(pooled, pooled_rbc_model, drop=rbc_drop)
+        if rbc_drop and n_dropped:
+            print(f"  Dropped {n_dropped}/{n_dropped + len(pooled)} pooled cells called 'rbc' "
+                  f"before fitting marker-channel GMMs")
 
     on_demand_fn = _make_pooled_on_demand_fn(
         frames, kept_csv_paths, kept_label_paths, kept_image_paths, granule_blob_channel
@@ -665,14 +879,28 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
         nan_note = f", dropped {n_nan} NaN (fully debris-excluded compartment)" if n_nan else ""
         print(f"Pooled GMM for channel {ch} ({final_col}): fit on {n_valid} cells across "
               f"{len(csv_paths)} position(s){nan_note}, separation={separation:.2f}")
-    return gmms, af_params
+    return gmms, af_params, pooled_rbc_model
 
 
 def run(csv_path, image_path, compartment, stat,
         output_dir, pos_thresh, neg_thresh, channels=None, dapi_channel=None, autofluor_channel=None,
         granule_flag_percentile=0.9, granule_drop_threshold=0.5, label_mask_path=None, pooled_gmms=None,
-        granule_blob_channel=None, pooled_af_params=None):
+        granule_blob_channel=None, pooled_af_params=None, pooled_rbc_model=None, rbc_drop=True):
     """
+    pooled_rbc_model: from fit_pooled_gmms()'s third return value -- reused
+    here (default True rbc_drop) to drop this position's own cells called
+    'rbc' against that shared, pooled model, exactly matching whatever
+    fit_pooled_gmms() already excluded from the marker-channel GMM fits
+    themselves. None falls back to fitting a model fresh on just this one
+    position's cells (standalone usage without fit_pooled_gmms, e.g. the
+    plain --csv/--image CLI) -- only as reliable as this position's own
+    cell count, same caveat as every other per-position-fallback in this
+    file. Either way, skipped entirely (no columns added) if
+    Max_Crosschannel_Pixel_Corr isn't in this CSV at all (see
+    cell_analysis.compute_max_pairwise_channel_corr() / add_rbc_score.py).
+    rbc_drop=False keeps the 'rbc_call'/'rbc_probability' columns for review
+    but calls positivity on every cell regardless -- see drop_rbc_cells().
+
     granule_blob_channel: only used for the standalone (no pooled_gmms)
     weak-separation fallback -- lets it compute Dot_Density on the fly with
     the same debris exclusion as --granule_blob_channel would have applied
@@ -752,6 +980,16 @@ def run(csv_path, image_path, compartment, stat,
 
     df["_x_px"] = df["Centroid_X_um"] / pixel_size_um
     df["_y_px"] = df["Centroid_Y_um"] / pixel_size_um
+
+    rbc_model = pooled_rbc_model
+    if rbc_model is None and "Max_Crosschannel_Pixel_Corr" in df.columns:
+        rbc_model = fit_pooled_rbc_model([csv_path], dapi_channel)
+    n_before_rbc = len(df)
+    df, n_rbc_dropped = drop_rbc_cells(df, rbc_model, drop=rbc_drop)
+    if n_rbc_dropped:
+        print(f"{name}: dropped {n_rbc_dropped}/{n_before_rbc} cells called 'rbc' "
+              f"(red-blood-cell/debris contamination) -- excluded from positivity calling, "
+              f"overlays, and CSV output entirely")
 
     if autofluor_channel is not None:
         # The autofluorescence channel's own burden calc isn't tied to any one
@@ -985,6 +1223,11 @@ def main():
                               "Stage 1, if any -- only affects the automatic Dot_Density fallback: "
                               "recomputes the same debris mask fresh from the image (deterministic, no "
                               "segmentation needed) so on-the-fly Dot_Density excludes the same pixels")
+    parser.add_argument("--no_rbc_drop", action="store_true",
+                         help="Disable automatic red-blood-cell/debris exclusion (on by default -- see "
+                              "compute_rbc_burden()). Fits a model fresh on this one CSV's own cells "
+                              "(no pooling across positions in this single-image CLI) -- still computes "
+                              "and keeps 'rbc_call'/'rbc_probability' columns for review either way.")
     args = parser.parse_args()
 
     run(args.csv, args.image, args.compartment, args.stat,
@@ -993,7 +1236,8 @@ def main():
         autofluor_channel=args.autofluor_channel,
         granule_flag_percentile=args.granule_flag_percentile,
         granule_drop_threshold=(None if args.no_granule_drop else args.granule_drop_threshold),
-        label_mask_path=args.label_mask, granule_blob_channel=args.granule_blob_channel)
+        label_mask_path=args.label_mask, granule_blob_channel=args.granule_blob_channel,
+        rbc_drop=(not args.no_rbc_drop))
 
 
 if __name__ == "__main__":

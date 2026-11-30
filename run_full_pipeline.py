@@ -179,12 +179,12 @@ def segment_one_image(raw_tif_path, args):
 
 def _call_positivity_one_worker(cells_csv_path, label_mask_path, preprocessed_path, args,
                                  pooled_gmms, channels, compartment_by_channel, stat_by_channel,
-                                 pooled_af_params=None):
+                                 pooled_af_params=None, pooled_rbc_model=None):
     try:
         out_folder = call_positivity_one_image(
             cells_csv_path, label_mask_path, preprocessed_path, args,
             pooled_gmms, channels, compartment_by_channel, stat_by_channel,
-            pooled_af_params=pooled_af_params,
+            pooled_af_params=pooled_af_params, pooled_rbc_model=pooled_rbc_model,
         )
         return cells_csv_path, True, out_folder
     except Exception:
@@ -193,7 +193,7 @@ def _call_positivity_one_worker(cells_csv_path, label_mask_path, preprocessed_pa
 
 def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path, args,
                                pooled_gmms, channels, compartment_by_channel, stat_by_channel,
-                               pooled_af_params=None):
+                               pooled_af_params=None, pooled_rbc_model=None):
     out_folder = os.path.dirname(cells_csv_path)
     name = os.path.splitext(os.path.basename(preprocessed_path))[0]
     print(f"\n--- Positivity calling + QC overlays: {name} ---")
@@ -213,6 +213,8 @@ def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path
         granule_drop_threshold=(None if args.no_granule_drop else args.granule_drop_threshold),
         pooled_gmms=pooled_gmms,
         pooled_af_params=pooled_af_params,
+        pooled_rbc_model=pooled_rbc_model,
+        rbc_drop=(not args.no_rbc_drop),
         granule_blob_channel=args.granule_blob_channel,
     )
     print(f"-> All outputs for {name} saved in: {out_folder}")
@@ -368,6 +370,11 @@ def main():
     parser.add_argument("--no_granule_drop", action="store_true",
                          help="Disable automatic dropping -- still compute and flag granule_burden/"
                               "high_granule_burden, just don't remove any cells")
+    parser.add_argument("--no_rbc_drop", action="store_true",
+                         help="Disable automatic red-blood-cell/debris exclusion (on by default -- see "
+                              "call_and_plot_positivity.compute_rbc_burden()). Still computes and keeps "
+                              "'rbc_call'/'rbc_probability' columns for review, just doesn't remove any "
+                              "cells, including from the pooled marker-channel GMM fits")
 
     # parallelism options
     parser.add_argument("--workers", type=int, default=1,
@@ -475,11 +482,12 @@ def main():
     cells_csv_paths = [seg_results[p][0] for p in seg_succeeded]
     label_mask_paths = [seg_results[p][1] for p in seg_succeeded]
     image_paths = [seg_results[p][2] for p in seg_succeeded]
-    pooled_gmms, pooled_af_params = positivity.fit_pooled_gmms(
+    pooled_gmms, pooled_af_params, pooled_rbc_model = positivity.fit_pooled_gmms(
         cells_csv_paths, channels, compartment_by_channel, stat_by_channel,
         label_mask_paths=label_mask_paths, image_paths=image_paths,
         granule_blob_channel=args.granule_blob_channel,
         autofluor_channel=args.autofluor_channel,
+        dapi_channel=dapi_channel, rbc_drop=(not args.no_rbc_drop),
     )
 
     # --- Stage 3/3: positivity calling + QC overlays per position (parallelizable) ---
@@ -496,7 +504,7 @@ def main():
     ) as pool:
         futures = [
             pool.submit(_call_positivity_one_worker, c, l, p, args, pooled_gmms, channels,
-                        compartment_by_channel, stat_by_channel, pooled_af_params)
+                        compartment_by_channel, stat_by_channel, pooled_af_params, pooled_rbc_model)
             for c, l, p in call_inputs
         ]
         for future in concurrent.futures.as_completed(futures):
