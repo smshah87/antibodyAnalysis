@@ -488,6 +488,7 @@ def main():
         granule_blob_channel=args.granule_blob_channel,
         autofluor_channel=args.autofluor_channel,
         dapi_channel=dapi_channel, rbc_drop=(not args.no_rbc_drop),
+        workers=args.workers, max_tasks_per_worker=args.max_tasks_per_worker,
     )
 
     # --- Stage 3/3: positivity calling + QC overlays per position (parallelizable) ---

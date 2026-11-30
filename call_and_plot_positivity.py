@@ -63,6 +63,7 @@ Output per channel:
 """
 
 import argparse
+import concurrent.futures
 import os
 
 import numpy as np
@@ -683,50 +684,90 @@ def _compute_and_cache_dot_density(frame, csv_path, label_mask_path, image_path,
     return dot_count, dot_density
 
 
-def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, granule_blob_channel):
+def _dot_density_worker(csv_path, label_path, image_path, channel, granule_blob_channel):
+    # Re-reads the CSV inside the worker rather than shipping the parent's frame over.
+    try:
+        frame = pd.read_csv(csv_path)
+        dc, dd = _compute_and_cache_dot_density(
+            frame, csv_path, label_path, image_path, channel, granule_blob_channel
+        )
+        return csv_path, np.asarray(dc), np.asarray(dd), None
+    except Exception as e:
+        return csv_path, None, None, f"{type(e).__name__}: {e}"
+
+
+def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, granule_blob_channel,
+                               kept_rows=None, workers=1, max_tasks_per_worker=25):
     """
     Builds the on_demand_dot_density_fn resolve_compartment_stat_with_dot_
-    density_fallback() expects, for the pooled (multi-position) case -- loops
-    over every position, computing + caching Dot_Density for whichever
-    channel is requested, and concatenates the results in the same row order
-    `frames` was concatenated in to build the pooled dataframe. Returns None
-    (per position) if that position's label mask or image is missing, so one
-    missing file degrades gracefully (NaN for that position's cells) instead
+    density_fallback() expects, for the pooled (multi-position) case --
+    computes + caches Dot_Density for every position that lacks it, and
+    concatenates the results in the same row order `frames` was concatenated
+    in to build the pooled dataframe. Returns NaN for a position whose label
+    mask or image is missing, so one missing file degrades gracefully instead
     of failing the whole batch.
+
+    kept_rows: row indices (into the full concatenation of `frames`) that
+    survived into the pooled dataframe -- e.g. after RBC exclusion -- so the
+    returned arrays line up with it. None means every row was kept.
+
+    Positions are computed in a recycled ProcessPoolExecutor (always, even at
+    workers=1): each one runs LoG blob detection on a full-size image, which
+    is single-threaded and slow, and repeated large tifffile reads in one
+    long-lived process can fail an allocation partway through a big batch.
     """
     def fn(channel):
         if label_mask_paths is None or image_paths is None:
             return None
         dd_col = f"Cell: Channel {channel}: Dot_Density"
         dc_col = f"Cell: Channel {channel}: Dot_Count"
-        dot_counts, dot_densities = [], []
+        results = {}
+        to_compute = []
         for frame, csv_path, label_path, image_path in zip(frames, csv_paths, label_mask_paths, image_paths):
             if dd_col in frame.columns and not frame[dd_col].isna().any():
-                dot_counts.append(frame[dc_col].values)
-                dot_densities.append(frame[dd_col].values)
-                continue
-            if not label_path or not image_path or not os.path.exists(label_path) or not os.path.exists(image_path):
+                results[csv_path] = (frame[dc_col].values, frame[dd_col].values)
+            elif not label_path or not image_path or not os.path.exists(label_path) or not os.path.exists(image_path):
                 print(f"    Skipping on-the-fly Dot_Density for {os.path.basename(csv_path)}: "
                       f"missing label mask or image")
-                dot_counts.append(np.full(len(frame), np.nan))
-                dot_densities.append(np.full(len(frame), np.nan))
-                continue
-            try:
-                dc, dd = _compute_and_cache_dot_density(
-                    frame, csv_path, label_path, image_path, channel, granule_blob_channel
-                )
-            except Exception as e:
-                print(f"    Failed computing on-the-fly Dot_Density for {os.path.basename(csv_path)}: {e}")
+            else:
+                to_compute.append((csv_path, label_path, image_path))
+
+        if to_compute:
+            print(f"    Computing Dot_Density for channel {channel} on {len(to_compute)} position(s) "
+                  f"with {workers} worker(s) (recycled every {max_tasks_per_worker})...")
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers, max_tasks_per_child=max_tasks_per_worker,
+            ) as pool:
+                futures = [pool.submit(_dot_density_worker, c, l, i, channel, granule_blob_channel)
+                           for c, l, i in to_compute]
+                for n_done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                    csv_path, dc, dd, err = future.result()
+                    if err:
+                        print(f"    Failed computing on-the-fly Dot_Density for "
+                              f"{os.path.basename(csv_path)}: {err}")
+                    else:
+                        results[csv_path] = (dc, dd)
+                    if n_done % 100 == 0 or n_done == len(to_compute):
+                        print(f"    ...{n_done}/{len(to_compute)} positions done")
+
+        dot_counts, dot_densities = [], []
+        for frame, csv_path in zip(frames, csv_paths):
+            dc, dd = results.get(csv_path, (None, None))
+            if dc is None or len(dc) != len(frame):
                 dc, dd = np.full(len(frame), np.nan), np.full(len(frame), np.nan)
             dot_counts.append(dc)
             dot_densities.append(dd)
-        return np.concatenate(dot_counts), np.concatenate(dot_densities)
+        all_dc, all_dd = np.concatenate(dot_counts), np.concatenate(dot_densities)
+        if kept_rows is not None:
+            all_dc, all_dd = all_dc[kept_rows], all_dd[kept_rows]
+        return all_dc, all_dd
     return fn
 
 
 def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel,
                      label_mask_paths=None, image_paths=None, granule_blob_channel=None,
-                     autofluor_channel=None, dapi_channel=None, rbc_drop=True):
+                     autofluor_channel=None, dapi_channel=None, rbc_drop=True,
+                     workers=1, max_tasks_per_worker=25):
     """
     Fits one shared 2-component GMM per channel, on cells pooled across every
     position's *_cells.csv in csv_paths, for run_full_pipeline.py to reuse
@@ -826,6 +867,7 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
     if not frames:
         raise ValueError("No readable *_cells.csv files to pool for GMM fitting")
     pooled = pd.concat(frames, ignore_index=True)
+    pooled["_pool_row"] = np.arange(len(pooled))
 
     pooled_rbc_model = fit_pooled_rbc_model(kept_csv_paths, dapi_channel) if dapi_channel is not None else None
     if pooled_rbc_model is not None:
@@ -833,9 +875,11 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
         if rbc_drop and n_dropped:
             print(f"  Dropped {n_dropped}/{n_dropped + len(pooled)} pooled cells called 'rbc' "
                   f"before fitting marker-channel GMMs")
+    kept_rows = pooled.pop("_pool_row").values
 
     on_demand_fn = _make_pooled_on_demand_fn(
-        frames, kept_csv_paths, kept_label_paths, kept_image_paths, granule_blob_channel
+        frames, kept_csv_paths, kept_label_paths, kept_image_paths, granule_blob_channel,
+        kept_rows=kept_rows, workers=workers, max_tasks_per_worker=max_tasks_per_worker,
     )
 
     gmms = {}
