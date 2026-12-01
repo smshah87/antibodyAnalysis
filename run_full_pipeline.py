@@ -378,10 +378,10 @@ def main():
                               "cells, including from the pooled marker-channel GMM fits")
     parser.add_argument("--dot_fallback_channels", type=int, nargs="*",
                          default=list(positivity.DEFAULT_DOT_FALLBACK_CHANNELS),
-                         help="Punctate channels (default: 3, DLL3) whose pooled split is always compared "
-                              "against Cell: Dot_Density, calling on whichever separates better. Any other "
-                              "channel keeps its own split (with a warning if it separates weakly). Pass "
-                              "with no values to disable Dot_Density entirely.")
+                         help="Punctate channels (default: 3, DLL3) that are always called on Cell: "
+                              "Dot_Density instead of their --compartment/--stat split. Any other channel "
+                              "keeps its own split (with a warning if it separates weakly). Pass with no "
+                              "values to disable Dot_Density entirely.")
 
     # parallelism options
     parser.add_argument("--workers", type=int, default=1,

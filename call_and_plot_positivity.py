@@ -81,9 +81,8 @@ from sklearn.mixture import GaussianMixture
 CALL_COLORS = {"positive": (0.2, 1.0, 0.2), "negative": (1.0, 0.2, 0.2), "ambiguous": (1.0, 1.0, 0.2)}
 
 # Separation below which a NON-punctate channel's split is flagged as low-confidence.
-# Punctate channels (DEFAULT_DOT_FALLBACK_CHANNELS) instead always compare their split
-# against Cell: Dot_Density and keep the better one -- see
-# resolve_compartment_stat_with_dot_density_fallback().
+# Punctate channels (DEFAULT_DOT_FALLBACK_CHANNELS) are always called on
+# Cell: Dot_Density instead -- see resolve_compartment_stat_with_dot_density_fallback().
 DOT_DENSITY_FALLBACK_THRESHOLD = 1.2
 
 # Channels allowed to use that fallback: only genuinely punctate markers. Under this
@@ -198,10 +197,12 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
                                                          fallback_channels=DEFAULT_DOT_FALLBACK_CHANNELS):
     """
     Fits a quick 2-component GMM on the requested (compartment, stat) column.
-    For a channel in fallback_channels (punctate markers, i.e. DLL3), also fits
-    one on 'Cell: Channel {channel}: Dot_Density' and keeps whichever of the
-    two separates better. Any other channel keeps its own split, with a
-    low-confidence warning if it separates below DOT_DENSITY_FALLBACK_THRESHOLD.
+    A channel in fallback_channels (punctate markers, i.e. DLL3) is always
+    called on 'Cell: Channel {channel}: Dot_Density' instead (the requested
+    split's separation is printed for reference); it keeps the requested split
+    only if Dot_Density can't be obtained. Any other channel keeps its own
+    split, with a low-confidence warning if it separates below
+    DOT_DENSITY_FALLBACK_THRESHOLD.
 
     on_demand_dot_density_fn: optional callable(channel) -> (dot_count_array,
     dot_density_array), each matching len(df), or None if it couldn't
@@ -251,11 +252,14 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
                   f"as low-confidence")
         return compartment, stat, gmm, separation, False
 
-    # A punctate (dot-fallback) channel: always score BOTH the requested split and
-    # Dot_Density, and keep whichever separates better. A fixed separation cutoff on
-    # the intensity split alone made the choice flip on small changes near the cutoff
-    # (3591: 1.17 -> 1.38 after the RBC filter change switched DLL3 from Dot_Density,
-    # sep 2.8, to Cytoplasm Mean, and the two pick largely different cells).
+    # A punctate channel (DLL3) is always called on Dot_Density. Choosing per tumor by
+    # separation (or by a fixed cutoff on the intensity split) made the method flip on
+    # small changes -- 3591 went from Dot_Density to Cytoplasm Mean after an RBC filter
+    # change, and the two pick largely different cells. Overlays showed Cytoplasm-Mean-
+    # only positives are mostly spillover from bright clumps next to a cell, while
+    # Dot_Density-only positives have puncta inside it. Dot_Density also separated
+    # better in every tumor checked. The requested split is still fit and printed for
+    # reference.
 
     dd_col = f"Cell: Channel {channel}: Dot_Density"
     # A column can exist in a pooled (pd.concat'd) dataframe -- pandas fills in the
@@ -289,13 +293,9 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
               f"column exists but has no valid cells; keeping {stat}")
         return compartment, stat, gmm, separation, False
 
-    if dd_separation > separation:
-        print(f"  Channel {channel}: Dot_Density separates better ({dd_separation:.2f} on '{dd_col}' vs "
-              f"{separation:.2f} on '{col}') -- calling on Dot_Density")
-        return "Cell", "Dot_Density", dd_gmm, dd_separation, True
-    print(f"  Channel {channel}: {stat} separates better ({separation:.2f} on '{col}' vs "
-          f"{dd_separation:.2f} on '{dd_col}') -- calling on {compartment} {stat}")
-    return compartment, stat, gmm, separation, False
+    print(f"  Channel {channel}: calling on Dot_Density (standard for punctate channels): separation "
+          f"{dd_separation:.2f} on '{dd_col}' (for reference, {separation:.2f} on '{col}')")
+    return "Cell", "Dot_Density", dd_gmm, dd_separation, True
 
 
 def correct_for_autofluorescence(df, channel, autofluor_channel, compartment, stat,
@@ -1429,9 +1429,9 @@ def main():
                               "and keeps 'rbc_call'/'rbc_probability' columns for review either way.")
     parser.add_argument("--dot_fallback_channels", type=int, nargs="*",
                          default=list(DEFAULT_DOT_FALLBACK_CHANNELS),
-                         help="Punctate channels (default: 3, DLL3) that are always scored on both their "
-                              "own split and Cell: Dot_Density, calling on whichever separates better. "
-                              "Pass with no values to disable Dot_Density entirely.")
+                         help="Punctate channels (default: 3, DLL3) that are always called on Cell: "
+                              "Dot_Density instead of their --compartment/--stat split. Pass with no "
+                              "values to disable Dot_Density entirely.")
     args = parser.parse_args()
 
     run(args.csv, args.image, args.compartment, args.stat,

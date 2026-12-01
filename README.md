@@ -580,17 +580,19 @@ threshold is a statistical split of that specific image's own intensity
 distribution, not a validated biological cutoff -- always check the
 separation value and the overlay/histogram images before trusting a result.
 
-**Automatic Dot_Density comparison (DLL3 only by default)**: for a punctate
-channel, `call_and_plot_positivity.py` always fits both the requested
-intensity split (e.g. `Cytoplasm: Channel 3: Mean`) and
-`Cell: Channel N: Dot_Density`, and calls on whichever has the higher
-separation (see `resolve_compartment_stat_with_dot_density_fallback()`).
-Dot_Density is computed on the fly from the saved label mask + image if it
-isn't cached yet. This replaced an earlier rule that only tried Dot_Density
-when the intensity split fell below 1.2, which made the choice flip on small
-changes near the cutoff (3591 went from Dot_Density at sep 2.8 to Cytoplasm
-Mean at sep 1.38, and the two methods pick largely different cells). Only
-channels listed in `--dot_fallback_channels` are compared -- default `3`
+**DLL3 is called on Dot_Density**: a punctate channel is always called on
+`Cell: Channel N: Dot_Density`, whatever `--compartment`/`--stat` says for it
+(see `resolve_compartment_stat_with_dot_density_fallback()`; the requested
+split's separation is still printed for reference). Dot_Density is computed on
+the fly from the saved label mask + image if it isn't cached yet. Earlier
+versions picked the method per tumor -- first by a 1.2 cutoff on the intensity
+split, then by whichever separated better -- which made the method flip on
+small changes (3591 switched methods after an RBC filter change, and the two
+pick largely different cells). Overlays showed Cytoplasm-Mean-only positives
+are mostly spillover from bright clumps next to a cell, while
+Dot_Density-only positives have puncta inside it, and Dot_Density separated
+better in every tumor checked. Only channels listed in
+`--dot_fallback_channels` are affected -- default `3`
 (DLL3 under this project's ch1 lineage / ch2 H4AC / ch3 DLL3 / ch4 DAPI
 convention). Any other channel keeps its own intensity split and prints a
 low-confidence warning if it separates below 1.2. Dot_Density is only biologically meaningful for a
