@@ -436,6 +436,11 @@ def main():
 
     print(f"Found {len(raw_files)} image(s) to process.")
     n_threads = args.threads_per_worker or max(1, (os.cpu_count() or args.workers) // args.workers)
+    # Set in this process's environment too, so every spawned worker inherits it at
+    # startup -- _limit_threads() runs only after the worker has already imported
+    # numpy (unpickling this module), too late for OpenBLAS, which otherwise commits
+    # ~120 MB per logical core (~5 GB per worker on a 40-thread machine) at import.
+    _limit_threads(n_threads)
 
     # --- Stage 1/3: preprocess + segment every image (parallelizable, cached per image) ---
     seg_results = {}  # raw_tif_path -> (cells_csv_path, label_mask_path, preprocessed_path)

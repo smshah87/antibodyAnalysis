@@ -69,6 +69,8 @@ import os
 import numpy as np
 import pandas as pd
 import tifffile
+import matplotlib
+matplotlib.use("Agg")  # file output only; the default Qt backend never frees closed figures without an event loop (~0.3 GB leaked per image)
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
