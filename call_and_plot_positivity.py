@@ -80,9 +80,19 @@ from sklearn.mixture import GaussianMixture
 
 CALL_COLORS = {"positive": (0.2, 1.0, 0.2), "negative": (1.0, 0.2, 0.2), "ambiguous": (1.0, 1.0, 0.2)}
 
-# Separation below which a channel automatically retries on Cell: Dot_Density
-# instead -- see resolve_compartment_stat_with_dot_density_fallback().
+# Separation below which a NON-punctate channel's split is flagged as low-confidence.
+# Punctate channels (DEFAULT_DOT_FALLBACK_CHANNELS) instead always compare their split
+# against Cell: Dot_Density and keep the better one -- see
+# resolve_compartment_stat_with_dot_density_fallback().
 DOT_DENSITY_FALLBACK_THRESHOLD = 1.2
+
+# Channels allowed to use that fallback: only genuinely punctate markers. Under this
+# project's channel convention (ch1 lineage marker, ch2 H4AC, ch3 DLL3, ch4 DAPI) that's
+# DLL3 alone -- Olig2/Sox9 are diffuse nuclear stains, where dot counting mostly
+# measures background speckle (checked on 1836: dot calls swung 99% -> 3% positive
+# between adjacent fields of the same tissue). A weakly separated non-punctate
+# channel keeps its intensity-based split instead.
+DEFAULT_DOT_FALLBACK_CHANNELS = (3,)
 
 
 def call_channel_positivity(df, channel, compartment="Cytoplasm", stat="Mean",
@@ -184,19 +194,20 @@ def _fit_2comp_gmm(x_raw):
 
 
 def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment, stat,
-                                                         on_demand_dot_density_fn=None):
+                                                         on_demand_dot_density_fn=None,
+                                                         fallback_channels=DEFAULT_DOT_FALLBACK_CHANNELS):
     """
-    Fits a quick 2-component GMM on the requested (compartment, stat) column
-    and checks its separation. If separation is below
-    DOT_DENSITY_FALLBACK_THRESHOLD (<1, "weak/overlapping" per the README's
-    separation guide) and this channel isn't already being called on
-    Dot_Density, retries on 'Cell: Channel {channel}: Dot_Density' instead.
+    Fits a quick 2-component GMM on the requested (compartment, stat) column.
+    For a channel in fallback_channels (punctate markers, i.e. DLL3), also fits
+    one on 'Cell: Channel {channel}: Dot_Density' and keeps whichever of the
+    two separates better. Any other channel keeps its own split, with a
+    low-confidence warning if it separates below DOT_DENSITY_FALLBACK_THRESHOLD.
 
     on_demand_dot_density_fn: optional callable(channel) -> (dot_count_array,
     dot_density_array), each matching len(df), or None if it couldn't
-    compute one (e.g. missing image/label-mask files). Called ONLY when
-    separation is weak AND 'Cell: Channel {channel}: Dot_Density' doesn't
-    already exist in df -- lets a caller compute it on the fly from the
+    compute one (e.g. missing image/label-mask files). Called ONLY for a
+    fallback channel whose 'Cell: Channel {channel}: Dot_Density' isn't
+    already fully cached in df -- lets a caller compute it on the fly from the
     already-segmented image (no re-segmentation needed, see
     cell_analysis.compute_dot_density_for_image()) instead of just warning
     that the column is missing. The returned arrays are added to df in
@@ -215,6 +226,11 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
     Always check the printed before/after separation and the resulting
     overlay before trusting a fallback result on a non-punctate channel.
 
+    fallback_channels: only these channels may fall back (default
+    DEFAULT_DOT_FALLBACK_CHANNELS, i.e. DLL3); None allows every channel. Any
+    other weakly separated channel keeps its own (compartment, stat) split,
+    with a warning.
+
     Returns (final_compartment, final_stat, gmm, separation, fell_back).
     gmm is already fitted on whichever column was ultimately chosen -- pass
     it straight to call_channel_positivity's gmm= to avoid refitting.
@@ -224,8 +240,22 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
         raise KeyError(f"Column '{col}' not found in CSV while resolving dot-density fallback")
     gmm, separation = _fit_2comp_gmm(df[col].values)
 
-    if gmm is None or stat == "Dot_Density" or separation >= DOT_DENSITY_FALLBACK_THRESHOLD:
+    if gmm is None or stat == "Dot_Density":
         return compartment, stat, gmm, separation, False
+
+    if fallback_channels is not None and channel not in fallback_channels:
+        if separation < DOT_DENSITY_FALLBACK_THRESHOLD:
+            print(f"  WARNING: Channel {channel}: separation {separation:.2f} on '{col}' "
+                  f"(<{DOT_DENSITY_FALLBACK_THRESHOLD:g}, weak/overlapping) -- not a dot-fallback channel "
+                  f"(allowed: {list(fallback_channels)}), so keeping this {stat} split; treat these calls "
+                  f"as low-confidence")
+        return compartment, stat, gmm, separation, False
+
+    # A punctate (dot-fallback) channel: always score BOTH the requested split and
+    # Dot_Density, and keep whichever separates better. A fixed separation cutoff on
+    # the intensity split alone made the choice flip on small changes near the cutoff
+    # (3591: 1.17 -> 1.38 after the RBC filter change switched DLL3 from Dot_Density,
+    # sep 2.8, to Cytoplasm Mean, and the two pick largely different cells).
 
     dd_col = f"Cell: Channel {channel}: Dot_Density"
     # A column can exist in a pooled (pd.concat'd) dataframe -- pandas fills in the
@@ -234,11 +264,14 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
     # batch as already covered and skip computing it for the positions that still
     # need it, which then crash later when Stage 3 reads their on-disk CSV directly.
     # Require full (no-NaN) coverage instead.
-    fully_cached = dd_col in df.columns and not df[dd_col].isna().any()
+    thr_col = dot_threshold_col(channel)
+    fully_cached = (dd_col in df.columns and not df[dd_col].isna().any()
+                    and (on_demand_dot_density_fn is None
+                         or (thr_col in df.columns and not df[thr_col].isna().any())))
     if not fully_cached and on_demand_dot_density_fn is not None:
-        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' "
-              f"(<{DOT_DENSITY_FALLBACK_THRESHOLD:.0f}, weak/overlapping) -- no fully-cached Dot_Density, "
-              f"computing it now from the already-segmented image(s) (no re-segmentation needed)...")
+        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' -- no fully-cached "
+              f"Dot_Density to compare against, computing it now from the already-segmented image(s) "
+              f"(no re-segmentation needed)...")
         result = on_demand_dot_density_fn(channel)
         if result is not None:
             dot_count, dot_density = result
@@ -246,23 +279,23 @@ def resolve_compartment_stat_with_dot_density_fallback(df, channel, compartment,
             df[dd_col] = dot_density
 
     if dd_col not in df.columns:
-        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' "
-              f"(<{DOT_DENSITY_FALLBACK_THRESHOLD:.0f}, weak/overlapping) -- Dot_Density fallback "
-              f"requested but '{dd_col}' isn't present and couldn't be computed on the fly "
-              f"(no label mask/image available); keeping {stat}")
+        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' -- '{dd_col}' isn't present "
+              f"and couldn't be computed on the fly (no label mask/image available); keeping {stat}")
         return compartment, stat, gmm, separation, False
 
     dd_gmm, dd_separation = _fit_2comp_gmm(df[dd_col].values)
     if dd_gmm is None:
-        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' -- Dot_Density fallback "
+        print(f"  Channel {channel}: separation {separation:.2f} on '{col}' -- Dot_Density "
               f"column exists but has no valid cells; keeping {stat}")
         return compartment, stat, gmm, separation, False
 
-    print(f"  Channel {channel}: separation {separation:.2f} on '{col}' "
-          f"(<{DOT_DENSITY_FALLBACK_THRESHOLD:.0f}, weak/overlapping) -- falling back to Dot_Density, "
-          f"separation {dd_separation:.2f} on '{dd_col}'. This fallback is only biologically "
-          f"meaningful for a genuinely punctate marker -- check the resulting overlay before trusting it.")
-    return "Cell", "Dot_Density", dd_gmm, dd_separation, True
+    if dd_separation > separation:
+        print(f"  Channel {channel}: Dot_Density separates better ({dd_separation:.2f} on '{dd_col}' vs "
+              f"{separation:.2f} on '{col}') -- calling on Dot_Density")
+        return "Cell", "Dot_Density", dd_gmm, dd_separation, True
+    print(f"  Channel {channel}: {stat} separates better ({separation:.2f} on '{col}' vs "
+          f"{dd_separation:.2f} on '{dd_col}') -- calling on {compartment} {stat}")
+    return compartment, stat, gmm, separation, False
 
 
 def correct_for_autofluorescence(df, channel, autofluor_channel, compartment, stat,
@@ -345,6 +378,14 @@ def compute_granule_burden_from_area_column(df, area_col, flag_percentile=0.9):
 # real nuclei, and their non-specific signal paints multiple marker channels
 # together almost pixel-for-pixel, unlike two independently-stained markers.
 RBC_BURDEN_COLUMNS = ("dapi", "area", "corr")
+
+# Absolute DAPI ceiling for an RBC drop, as a fraction of the batch's median nuclear
+# DAPI. The DAPI-only GMM gate alone isn't enough: in a tumor with few RBCs (3796) its
+# "low" component lands on dim-but-real nuclei, which then got dropped (9.1% of 3796).
+# Genuine RBC ghosts sit around 5-15% of the median (1836's RBC-packed vessel: DAPI
+# ~40-85 vs median ~500), so 25% keeps every RBC catch in 1836/2006/3441 while cutting
+# 3796's drops to 2.6%.
+RBC_DAPI_MAX_FRACTION_OF_MEDIAN = 0.25
 
 
 def _rbc_composite_z(df, dapi_col, area_col="Cell: Area", corr_col="Max_Crosschannel_Pixel_Corr",
@@ -484,17 +525,36 @@ def fit_pooled_rbc_model(csv_paths, dapi_channel, dapi_compartment="Nucleus",
         print("  Not enough valid cells to fit an RBC-burden model -- skipping RBC exclusion.")
         return None
 
-    n_rbc = (compute_rbc_burden(pooled, dapi_channel, dapi_compartment, area_col, corr_col,
-                                 pos_thresh, neg_thresh, norm=norm, gmm=gmm)[0] == "rbc").sum()
-    print(f"  Pooled RBC-burden model (across {len(csv_paths)} position(s), {len(pooled)} cells): "
-          f"separation={separation:.2f}, {n_rbc}/{len(pooled)} cells called 'rbc' "
-          f"({100 * n_rbc / len(pooled):.1f}%)")
-    return {
-        "gmm": gmm, "norm": norm, "separation": separation,
+    # DAPI gate: a second, DAPI-only 2-component GMM on log1p(nuclear DAPI), pooled
+    # the same way. A cell is only dropped if the composite score calls it 'rbc' AND
+    # it confidently sits in the near-background DAPI component. Without this gate,
+    # real but somewhat dimmer nuclei carrying bright punctate/granular signal (which
+    # lights up several channels together and so scores high on cross-channel
+    # correlation) were being dropped -- e.g. 25% of 3796, largely DLL3-rich cells,
+    # vs 9% with the gate, while 1836's genuine RBC-packed vessel was caught either way.
+    dapi_col = f"{dapi_compartment}: Channel {dapi_channel}: Mean"
+    dapi_vals = pooled[dapi_col].astype(float)
+    dapi_vals = np.log1p(dapi_vals[dapi_vals.notna()].clip(lower=0)).values.reshape(-1, 1)
+    dapi_gmm = GaussianMixture(n_components=2, random_state=0, n_init=10).fit(dapi_vals) \
+        if len(dapi_vals) >= 2 else None
+
+    dapi_median = float(pooled[dapi_col].astype(float).median())
+    model = {
+        "gmm": gmm, "norm": norm, "separation": separation, "dapi_gmm": dapi_gmm,
+        "dapi_max_for_drop": RBC_DAPI_MAX_FRACTION_OF_MEDIAN * dapi_median,
         "dapi_channel": dapi_channel, "dapi_compartment": dapi_compartment,
         "area_col": area_col, "corr_col": corr_col,
         "pos_thresh": pos_thresh, "neg_thresh": neg_thresh,
     }
+    scored, _ = drop_rbc_cells(pooled, model, drop=False)
+    n_composite = int((scored["rbc_call"] == "rbc").sum() + (scored["rbc_call"] == "rbc_like_nucleated").sum())
+    n_rbc = int((scored["rbc_call"] == "rbc").sum())
+    print(f"  Pooled RBC-burden model (across {len(csv_paths)} position(s), {len(pooled)} cells): "
+          f"separation={separation:.2f}, {n_rbc}/{len(pooled)} cells called 'rbc' "
+          f"({100 * n_rbc / len(pooled):.1f}%; {n_composite - n_rbc} more scored RBC-like but kept "
+          f"because their DAPI isn't near background; drop ceiling DAPI < "
+          f"{model['dapi_max_for_drop']:.0f} = {RBC_DAPI_MAX_FRACTION_OF_MEDIAN:g} x median {dapi_median:.0f})")
+    return model
 
 
 def drop_rbc_cells(df, model, drop=True):
@@ -503,6 +563,11 @@ def drop_rbc_cells(df, model, drop=True):
     fit_pooled_rbc_model(); None skips this entirely, e.g. older data
     without Max_Crosschannel_Pixel_Corr) and, if drop (default True -- this
     runs by default, not opt-in), removes rows confidently called 'rbc'.
+    When the model carries a DAPI gate ('dapi_gmm'), a composite 'rbc' call
+    only stands if the cell's nuclear DAPI is also confidently in the
+    near-background component AND below 'dapi_max_for_drop' (see
+    RBC_DAPI_MAX_FRACTION_OF_MEDIAN); otherwise it's relabeled
+    'rbc_like_nucleated' and kept.
     Cells called 'ambiguous' are kept either way, same spirit as marker-
     channel calling's ambiguous zone -- only a confident call acts on
     anything. Always adds 'rbc_probability'/'rbc_call' columns when a model
@@ -518,6 +583,21 @@ def drop_rbc_cells(df, model, drop=True):
         model["pos_thresh"], model["neg_thresh"], norm=model["norm"], gmm=model["gmm"],
     )
     df = df.copy()
+    dapi_gmm = model.get("dapi_gmm")
+    if dapi_gmm is not None:
+        dapi_col = f"{model['dapi_compartment']}: Channel {model['dapi_channel']}: Mean"
+        dapi = df[dapi_col].astype(float)
+        p_bg = np.full(len(df), np.nan)
+        ok = dapi.notna().values
+        if ok.any():
+            low_idx = int(np.argmin(dapi_gmm.means_.ravel()))
+            p_bg[ok] = dapi_gmm.predict_proba(np.log1p(dapi[ok].clip(lower=0)).values.reshape(-1, 1))[:, low_idx]
+        df["dapi_background_probability"] = p_bg
+        near_bg = p_bg > model["pos_thresh"]
+        dapi_max = model.get("dapi_max_for_drop")
+        if dapi_max is not None and np.isfinite(dapi_max):
+            near_bg &= (dapi < dapi_max).values
+        call = np.where((call == "rbc") & ~near_bg, "rbc_like_nucleated", call)
     df["rbc_probability"] = p_rbc
     df["rbc_call"] = call
     if not drop:
@@ -659,7 +739,7 @@ def resolve_channels_and_compartment(image_path, channels, compartment, dapi_cha
 
 
 def _compute_and_cache_dot_density(frame, csv_path, label_mask_path, image_path, channel,
-                                    granule_blob_channel):
+                                    granule_blob_channel, threshold_abs=None):
     """
     Computes Cell: Channel {channel}: Dot_Count/Dot_Density for every cell in
     `frame` (one position's already-loaded *_cells.csv dataframe), reusing
@@ -678,24 +758,75 @@ def _compute_and_cache_dot_density(frame, csv_path, label_mask_path, image_path,
     dot_count, dot_density = cell_analysis.compute_dot_density_for_image(
         image, cell_labels, label_ids, frame["Cell: Area"].values, channel,
         granule_blob_channel=granule_blob_channel, pixel_size_um=pixel_size_um,
+        puncta_log_threshold_abs=threshold_abs,
     )
     frame[f"Cell: Channel {channel}: Dot_Count"] = dot_count
     frame[f"Cell: Channel {channel}: Dot_Density"] = dot_density
+    frame[dot_threshold_col(channel)] = threshold_abs if threshold_abs is not None else np.nan
     frame.to_csv(csv_path, index=False)
     print(f"    Computed + cached Dot_Density for channel {channel} in {os.path.basename(csv_path)}")
     return dot_count, dot_density
 
 
-def _dot_density_worker(csv_path, label_path, image_path, channel, granule_blob_channel):
+def dot_threshold_col(channel):
+    return f"Cell: Channel {channel}: Dot_Threshold"
+
+
+def _dot_density_worker(csv_path, label_path, image_path, channel, granule_blob_channel, threshold_abs):
     # Re-reads the CSV inside the worker rather than shipping the parent's frame over.
     try:
         frame = pd.read_csv(csv_path)
         dc, dd = _compute_and_cache_dot_density(
-            frame, csv_path, label_path, image_path, channel, granule_blob_channel
+            frame, csv_path, label_path, image_path, channel, granule_blob_channel, threshold_abs
         )
         return csv_path, np.asarray(dc), np.asarray(dd), None
     except Exception as e:
         return csv_path, None, None, f"{type(e).__name__}: {e}"
+
+
+def _log_max_worker(image_path, channel):
+    try:
+        image = tifffile.imread(image_path)
+        pixel_size_um = preprocess.get_pixel_size_um(image_path)
+        return cell_analysis.log_response_max(
+            image[channel - 1],
+            cell_analysis.PUNCTA_MIN_DIAMETER_UM / pixel_size_um,
+            cell_analysis.PUNCTA_MAX_DIAMETER_UM / pixel_size_um,
+        )
+    except Exception:
+        return None
+
+
+DOT_THRESHOLD_CALIBRATION_SAMPLE = 60
+
+
+def calibrate_tumor_dot_threshold(image_paths, channel, workers=1, max_tasks_per_worker=25,
+                                  sample_size=DOT_THRESHOLD_CALIBRATION_SAMPLE):
+    """
+    One absolute LoG cutoff for a whole tumor/batch: PUNCTA_LOG_THRESHOLD_REL x
+    the MEDIAN per-image max LoG response over an evenly spaced sample of
+    positions. Keeps roughly the old per-image sensitivity for a typical field,
+    but every field now shares the same cutoff -- see
+    cell_analysis.log_response_max() for why. The median (not mean/max) keeps a
+    few artifact-heavy fields from dragging the shared cutoff up.
+    """
+    paths = [p for p in image_paths if p and os.path.exists(p)]
+    if not paths:
+        return None
+    idx = np.unique(np.linspace(0, len(paths) - 1, min(sample_size, len(paths))).round().astype(int))
+    sample = [paths[i] for i in idx]
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers, max_tasks_per_child=max_tasks_per_worker,
+    ) as pool:
+        maxima = [m for m in pool.map(_log_max_worker, sample, [channel] * len(sample)) if m is not None]
+    if not maxima:
+        return None
+    maxima = np.asarray(maxima)
+    threshold = cell_analysis.PUNCTA_LOG_THRESHOLD_REL * float(np.median(maxima))
+    print(f"    Per-tumor Dot_Density cutoff for channel {channel}: {threshold:.5g} "
+          f"(= {cell_analysis.PUNCTA_LOG_THRESHOLD_REL} x median max-LoG {np.median(maxima):.5g} over "
+          f"{len(maxima)} sampled positions; per-image max ranged {maxima.min():.5g}-{maxima.max():.5g})")
+    return threshold
 
 
 def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, granule_blob_channel,
@@ -723,10 +854,14 @@ def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, 
             return None
         dd_col = f"Cell: Channel {channel}: Dot_Density"
         dc_col = f"Cell: Channel {channel}: Dot_Count"
+        thr_col = dot_threshold_col(channel)
         results = {}
         to_compute = []
         for frame, csv_path, label_path, image_path in zip(frames, csv_paths, label_mask_paths, image_paths):
-            if dd_col in frame.columns and not frame[dd_col].isna().any():
+            # Only reuse a cache made with a per-tumor cutoff (thr_col present) -- older
+            # per-image-relative counts aren't comparable across fields.
+            if (dd_col in frame.columns and not frame[dd_col].isna().any()
+                    and thr_col in frame.columns and not frame[thr_col].isna().any()):
                 results[csv_path] = (frame[dc_col].values, frame[dd_col].values)
             elif not label_path or not image_path or not os.path.exists(label_path) or not os.path.exists(image_path):
                 print(f"    Skipping on-the-fly Dot_Density for {os.path.basename(csv_path)}: "
@@ -735,12 +870,26 @@ def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, 
                 to_compute.append((csv_path, label_path, image_path))
 
         if to_compute:
+            if results:
+                # Mixed batch: some positions already carry a per-tumor cutoff -- reuse it
+                # so the whole tumor stays on one cutoff.
+                threshold_abs = float(next(
+                    f[thr_col].iloc[0] for f, c in zip(frames, csv_paths)
+                    if c in results and len(f)
+                ))
+                print(f"    Reusing this batch's existing per-tumor Dot_Density cutoff for channel "
+                      f"{channel}: {threshold_abs:.5g}")
+            else:
+                threshold_abs = calibrate_tumor_dot_threshold(
+                    image_paths, channel, workers=workers, max_tasks_per_worker=max_tasks_per_worker,
+                )
             print(f"    Computing Dot_Density for channel {channel} on {len(to_compute)} position(s) "
                   f"with {workers} worker(s) (recycled every {max_tasks_per_worker})...")
             with concurrent.futures.ProcessPoolExecutor(
                 max_workers=workers, max_tasks_per_child=max_tasks_per_worker,
             ) as pool:
-                futures = [pool.submit(_dot_density_worker, c, l, i, channel, granule_blob_channel)
+                futures = [pool.submit(_dot_density_worker, c, l, i, channel, granule_blob_channel,
+                                       threshold_abs)
                            for c, l, i in to_compute]
                 for n_done, future in enumerate(concurrent.futures.as_completed(futures), 1):
                     csv_path, dc, dd, err = future.result()
@@ -769,7 +918,8 @@ def _make_pooled_on_demand_fn(frames, csv_paths, label_mask_paths, image_paths, 
 def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel,
                      label_mask_paths=None, image_paths=None, granule_blob_channel=None,
                      autofluor_channel=None, dapi_channel=None, rbc_drop=True,
-                     workers=1, max_tasks_per_worker=25):
+                     workers=1, max_tasks_per_worker=25,
+                     dot_fallback_channels=DEFAULT_DOT_FALLBACK_CHANNELS):
     """
     Fits one shared 2-component GMM per channel, on cells pooled across every
     position's *_cells.csv in csv_paths, for run_full_pipeline.py to reuse
@@ -895,7 +1045,8 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
 
         final_compartment, final_stat, gmm, separation, fell_back = \
             resolve_compartment_stat_with_dot_density_fallback(
-                pooled, ch, compartment, stat, on_demand_dot_density_fn=on_demand_fn
+                pooled, ch, compartment, stat, on_demand_dot_density_fn=on_demand_fn,
+                fallback_channels=dot_fallback_channels,
             )
         if gmm is None:
             raise ValueError(f"No valid cells to fit a pooled GMM for channel {ch} on '{col}'")
@@ -931,7 +1082,8 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
 def run(csv_path, image_path, compartment, stat,
         output_dir, pos_thresh, neg_thresh, channels=None, dapi_channel=None, autofluor_channel=None,
         granule_flag_percentile=0.9, granule_drop_threshold=0.5, label_mask_path=None, pooled_gmms=None,
-        granule_blob_channel=None, pooled_af_params=None, pooled_rbc_model=None, rbc_drop=True):
+        granule_blob_channel=None, pooled_af_params=None, pooled_rbc_model=None, rbc_drop=True,
+        dot_fallback_channels=DEFAULT_DOT_FALLBACK_CHANNELS):
     """
     pooled_rbc_model: from fit_pooled_gmms()'s third return value -- reused
     here (default True rbc_drop) to drop this position's own cells called
@@ -1129,7 +1281,8 @@ def run(csv_path, image_path, compartment, stat,
                 return dot_count, dot_density
 
             ch_compartment, ch_stat, pre_fit_gmm, _, _ = resolve_compartment_stat_with_dot_density_fallback(
-                df, ch, ch_compartment, ch_stat, on_demand_dot_density_fn=_single_image_on_demand
+                df, ch, ch_compartment, ch_stat, on_demand_dot_density_fn=_single_image_on_demand,
+                fallback_channels=dot_fallback_channels,
             )
 
         print(f"\nChannel {ch} ({ch_compartment}):")
@@ -1274,6 +1427,11 @@ def main():
                               "compute_rbc_burden()). Fits a model fresh on this one CSV's own cells "
                               "(no pooling across positions in this single-image CLI) -- still computes "
                               "and keeps 'rbc_call'/'rbc_probability' columns for review either way.")
+    parser.add_argument("--dot_fallback_channels", type=int, nargs="*",
+                         default=list(DEFAULT_DOT_FALLBACK_CHANNELS),
+                         help="Punctate channels (default: 3, DLL3) that are always scored on both their "
+                              "own split and Cell: Dot_Density, calling on whichever separates better. "
+                              "Pass with no values to disable Dot_Density entirely.")
     args = parser.parse_args()
 
     run(args.csv, args.image, args.compartment, args.stat,
@@ -1283,7 +1441,7 @@ def main():
         granule_flag_percentile=args.granule_flag_percentile,
         granule_drop_threshold=(None if args.no_granule_drop else args.granule_drop_threshold),
         label_mask_path=args.label_mask, granule_blob_channel=args.granule_blob_channel,
-        rbc_drop=(not args.no_rbc_drop))
+        rbc_drop=(not args.no_rbc_drop), dot_fallback_channels=tuple(args.dot_fallback_channels))
 
 
 if __name__ == "__main__":

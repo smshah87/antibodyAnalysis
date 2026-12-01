@@ -518,7 +518,19 @@ composite score and fits a 2-component GMM on it, pooled across the whole
 batch for the same reason `fit_pooled_gmms()` pools marker channels: the
 contaminated fraction varies a lot field to field (one position can be ~90%
 RBCs, the next clean), so one position's own cells aren't a reliable sample
-size to fit this on alone. Cells confidently called `rbc` are dropped
+size to fit this on alone. A composite `rbc` call is then **gated on DAPI**:
+a second pooled 2-component GMM on log nuclear DAPI identifies the
+near-background component, and a cell is only dropped if it's also
+confidently (>0.8) in that component **and** its nuclear DAPI is below 25% of
+the batch median (`RBC_DAPI_MAX_FRACTION_OF_MEDIAN`; in a tumor with few RBCs
+the DAPI GMM's low component otherwise lands on dim-but-real nuclei -- this
+cut 3796's drops from 9.1% to 2.6% while every RBC catch in 1836, 2006 and
+3441 stayed dropped) -- otherwise it's labeled
+`rbc_like_nucleated` and kept (`dapi_background_probability` is saved for
+review). Without the gate, real but dimmer nuclei with bright punctate or
+granular signal (which scores high on cross-channel correlation) were dropped
+too: 25% of 3796, largely DLL3-rich cells, vs 9% gated, while 1836's RBC-packed
+vessel was removed either way. Cells confidently called `rbc` are dropped
 **before** the marker-channel GMMs are fit, not after -- unlike granule-burden
 dropping (whose "negligible effect on the pooled fit" doesn't hold here),
 leaving RBCs in would shift a channel's threshold for every position sharing
@@ -568,23 +580,34 @@ threshold is a statistical split of that specific image's own intensity
 distribution, not a validated biological cutoff -- always check the
 separation value and the overlay/histogram images before trusting a result.
 
-**Automatic Dot_Density fallback**: whenever a channel's intensity-based
-separation comes out below 1 (weak/overlapping), `call_and_plot_positivity.py`
-automatically retries that channel on `Cell: Channel N: Dot_Density` instead
-(see `resolve_compartment_stat_with_dot_density_fallback()`), *if* that
-column exists (i.e. `cell_analysis.py` was run with `--puncta_channel` for
-that channel) -- otherwise it just warns and keeps the original intensity
-call. This is a blanket, automatic version of the originally-manual DLL3
-Dot_Density decision below, applied per-channel regardless of marker type.
-**Know the risk before trusting a fallback result**: Dot_Density is only
-biologically meaningful for a genuinely punctate marker -- for a diffuse
-nuclear TF (Olig2/SOX9), puncta detection on non-punctate signal is mostly
-measuring noise, so a fallback reporting separation >= 1 doesn't mean the
-calls got more correct, just that the noise happened to split into two GMM
-components. Both separation values are printed when this triggers, and
-`column_used` in `_separation_summary.csv` tells you which column a given
-channel actually ended up called on -- always check that and the resulting
-overlay for any channel that triggered this fallback.
+**Automatic Dot_Density comparison (DLL3 only by default)**: for a punctate
+channel, `call_and_plot_positivity.py` always fits both the requested
+intensity split (e.g. `Cytoplasm: Channel 3: Mean`) and
+`Cell: Channel N: Dot_Density`, and calls on whichever has the higher
+separation (see `resolve_compartment_stat_with_dot_density_fallback()`).
+Dot_Density is computed on the fly from the saved label mask + image if it
+isn't cached yet. This replaced an earlier rule that only tried Dot_Density
+when the intensity split fell below 1.2, which made the choice flip on small
+changes near the cutoff (3591 went from Dot_Density at sep 2.8 to Cytoplasm
+Mean at sep 1.38, and the two methods pick largely different cells). Only
+channels listed in `--dot_fallback_channels` are compared -- default `3`
+(DLL3 under this project's ch1 lineage / ch2 H4AC / ch3 DLL3 / ch4 DAPI
+convention). Any other channel keeps its own intensity split and prints a
+low-confidence warning if it separates below 1.2. Dot_Density is only biologically meaningful for a
+genuinely punctate marker: for a diffuse nuclear TF (Olig2/SOX9), puncta
+detection mostly counts background speckle -- on 1836, Olig2 dot calls swung
+from 99% to 3% positive between adjacent fields of the same tissue. Pass
+`--dot_fallback_channels` with no values to disable Dot_Density entirely.
+
+In the pooled (run_full_pipeline.py) path, the LoG dot-detection cutoff is
+set **once per tumor/batch** -- `PUNCTA_LOG_THRESHOLD_REL` x the median
+per-image max LoG response over ~60 evenly sampled positions (see
+`calibrate_tumor_dot_threshold()`) -- rather than relative to each image's own
+brightest spot, which let a single bright artifact suppress dot counts for a
+whole field. The cutoff used is stored per cell as `Cell: Channel N:
+Dot_Threshold`; cached Dot_Density without that column is recomputed.
+`column_used` in `_separation_summary.csv` tells you which column a channel
+actually ended up called on.
 
 ### compare_intensity_by_call.py
 

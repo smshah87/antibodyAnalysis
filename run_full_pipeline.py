@@ -216,6 +216,7 @@ def call_positivity_one_image(cells_csv_path, label_mask_path, preprocessed_path
         pooled_rbc_model=pooled_rbc_model,
         rbc_drop=(not args.no_rbc_drop),
         granule_blob_channel=args.granule_blob_channel,
+        dot_fallback_channels=tuple(args.dot_fallback_channels),
     )
     print(f"-> All outputs for {name} saved in: {out_folder}")
     return out_folder
@@ -375,6 +376,12 @@ def main():
                               "call_and_plot_positivity.compute_rbc_burden()). Still computes and keeps "
                               "'rbc_call'/'rbc_probability' columns for review, just doesn't remove any "
                               "cells, including from the pooled marker-channel GMM fits")
+    parser.add_argument("--dot_fallback_channels", type=int, nargs="*",
+                         default=list(positivity.DEFAULT_DOT_FALLBACK_CHANNELS),
+                         help="Punctate channels (default: 3, DLL3) whose pooled split is always compared "
+                              "against Cell: Dot_Density, calling on whichever separates better. Any other "
+                              "channel keeps its own split (with a warning if it separates weakly). Pass "
+                              "with no values to disable Dot_Density entirely.")
 
     # parallelism options
     parser.add_argument("--workers", type=int, default=1,
@@ -494,6 +501,7 @@ def main():
         autofluor_channel=args.autofluor_channel,
         dapi_channel=dapi_channel, rbc_drop=(not args.no_rbc_drop),
         workers=args.workers, max_tasks_per_worker=args.max_tasks_per_worker,
+        dot_fallback_channels=tuple(args.dot_fallback_channels),
     )
 
     # --- Stage 3/3: positivity calling + QC overlays per position (parallelizable) ---

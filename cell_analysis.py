@@ -59,6 +59,7 @@ from skimage.measure import regionprops_table, label as label_components
 from skimage.filters import threshold_otsu
 from skimage.morphology import disk, dilation
 from skimage.feature import blob_log
+from skimage.util import img_as_float
 
 import preprocess
 
@@ -342,8 +343,28 @@ def segment_granule_blobs(channel_img, min_area_px, max_eccentricity, min_solidi
     return mask
 
 
+def log_response_max(channel_img, min_diameter_px, max_diameter_px, num_sigma=5):
+    """
+    The largest scale-normalized LoG response anywhere in channel_img -- exactly
+    the reference value skimage's blob_log() multiplies threshold_rel by.
+    Used to calibrate ONE absolute detection cutoff per tumor (threshold_rel x
+    the median of this over a sample of positions) instead of letting each
+    image rescale its own cutoff to whatever its single brightest spot is: a
+    lone bright artifact otherwise raises the cutoff for every cell in that
+    field (seen in practice -- adjacent fields of the same tissue going from
+    ~48 to ~6 dots/cell purely from one bright speck).
+    """
+    img = img_as_float(channel_img)
+    min_sigma = min_diameter_px / (2 * np.sqrt(2))
+    max_sigma = max_diameter_px / (2 * np.sqrt(2))
+    best = -np.inf
+    for s in np.linspace(min_sigma, max_sigma, num_sigma):
+        best = max(best, float((-ndimage.gaussian_laplace(img, s) * s ** 2).max()))
+    return best
+
+
 def detect_puncta_blobs(channel_img, min_diameter_px, max_diameter_px, threshold_rel,
-                         granule_blob_mask=None, num_sigma=5, overlap=0.5):
+                         granule_blob_mask=None, num_sigma=5, overlap=0.5, threshold_abs=None):
     """
     Finds small, bright, punctate real signal (e.g. DLL3) via Laplacian-of-
     Gaussian (LoG) blob detection -- the inverse problem to
@@ -379,6 +400,10 @@ def detect_puncta_blobs(channel_img, min_diameter_px, max_diameter_px, threshold
     every debris blob's rim -- confirmed empirically. Filtering by center
     location afterward gets the same exclusion without that artifact.
 
+    threshold_abs: if given, used as a fixed LoG response cutoff (same units as
+    log_response_max()) and threshold_rel is ignored -- see log_response_max()
+    for why a per-tumor absolute cutoff is preferred over a per-image relative one.
+
     Returns an (N, 3) array of (y, x, sigma) for each detected punctum,
     already filtered against granule_blob_mask if given.
     """
@@ -386,7 +411,8 @@ def detect_puncta_blobs(channel_img, min_diameter_px, max_diameter_px, threshold
     max_sigma = max_diameter_px / (2 * np.sqrt(2))
     blobs = blob_log(
         channel_img, min_sigma=min_sigma, max_sigma=max_sigma, num_sigma=num_sigma,
-        threshold=None, threshold_rel=threshold_rel, overlap=overlap,
+        threshold=threshold_abs, threshold_rel=None if threshold_abs is not None else threshold_rel,
+        overlap=overlap,
     )
     if granule_blob_mask is not None and len(blobs) > 0:
         ys = np.clip(np.round(blobs[:, 0]).astype(int), 0, channel_img.shape[0] - 1)
@@ -427,7 +453,8 @@ def compute_dot_density_for_image(image, cell_labels, label_ids, cell_area_um2, 
                                    granule_blob_max_eccentricity=GRANULE_BLOB_MAX_ECCENTRICITY,
                                    granule_blob_min_solidity=GRANULE_BLOB_MIN_SOLIDITY,
                                    granule_blob_min_intensity_ratio=GRANULE_BLOB_MIN_INTENSITY_RATIO,
-                                   granule_blob_mask_expansion_px=GRANULE_BLOB_MASK_EXPANSION_PX):
+                                   granule_blob_mask_expansion_px=GRANULE_BLOB_MASK_EXPANSION_PX,
+                                   puncta_log_threshold_abs=None):
     """
     Cell-compartment Dot_Count/Dot_Density for one already-segmented image,
     reusing its saved whole-cell label mask (cell_labels, e.g. from
@@ -465,6 +492,7 @@ def compute_dot_density_for_image(image, cell_labels, label_ids, cell_area_um2, 
     blobs = detect_puncta_blobs(
         image[channel - 1], puncta_min_diameter_px, puncta_max_diameter_px,
         puncta_log_threshold_rel, granule_blob_mask=mask_for_puncta,
+        threshold_abs=puncta_log_threshold_abs,
     )
     dot_count = count_puncta_per_cell(blobs, cell_labels_clean, label_ids)
     dot_density = dot_count / np.clip(np.asarray(cell_area_um2, dtype=float), 1e-6, None)
