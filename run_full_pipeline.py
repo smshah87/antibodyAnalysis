@@ -382,6 +382,15 @@ def main():
                               "Dot_Density instead of their --compartment/--stat split. Any other channel "
                               "keeps its own split (with a warning if it separates weakly). Pass with no "
                               "values to disable Dot_Density entirely.")
+    parser.add_argument("--qc_nuclear_channels", type=int, nargs="*", default=[1, 2],
+                         help="Nuclear stains checked for nuclear specificity by the end-of-run staining QC "
+                              "(see staining_qc.py; default: 1 2 = lineage marker, H4AC)")
+    parser.add_argument("--qc_uniform_channels", type=int, nargs="*", default=[2],
+                         help="Stains expected in every nucleus, checked for field-to-field evenness by the "
+                              "staining QC (default: 2 = H4AC; DAPI is always checked)")
+    parser.add_argument("--no_staining_qc", action="store_true",
+                         help="Skip the end-of-run per-tumor staining QC (writes staining_qc.csv and warns "
+                              "if this tumor's staining looks technically poor)")
 
     # parallelism options
     parser.add_argument("--workers", type=int, default=1,
@@ -539,6 +548,19 @@ def main():
         print("Failed during positivity calling:")
         for f in call_failed:
             print(f"  - {f}")
+
+    if not args.no_staining_qc:
+        import staining_qc
+        print(f"\n{'=' * 70}\nStaining QC\n{'=' * 70}")
+        try:
+            staining_qc.run_for_tumor(
+                output_root, label=os.path.basename(os.path.normpath(args.input_dir)),
+                nuclear_channels=tuple(args.qc_nuclear_channels),
+                uniform_channels=tuple(args.qc_uniform_channels),
+                dapi_channel=dapi_channel if dapi_channel is not None else 4,
+            )
+        except Exception as e:
+            print(f"  Staining QC failed (results above are unaffected): {e}")
 
 
 if __name__ == "__main__":

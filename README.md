@@ -245,6 +245,9 @@ channel-count limit anywhere in the pipeline.
 | `--workers` | Number of images to process in parallel (see "Batches can run in parallel" above). Even the default of 1 runs in its own (recycled) worker process rather than this script's own process, so `--max_tasks_per_worker` recycling always applies | 1 |
 | `--threads_per_worker` | CPU threads each worker process may use when `--workers > 1` | `cpu_count // --workers` |
 | `--max_tasks_per_worker` | Recycle each worker process after it has handled this many images, instead of reusing the same one for the whole batch -- segmentation/plotting hold onto some memory per image that isn't fully released, so a long-lived worker's footprint creeps up over hundreds of images and can eventually hit an out-of-memory error mid-batch. Applies regardless of `--workers`, including the default of 1 | 25 |
+| `--qc_nuclear_channels` | Nuclear stains the end-of-run staining QC checks for nuclear specificity (see "Staining QC" below) | `1 2` |
+| `--qc_uniform_channels` | Stains expected in every nucleus, checked for field-to-field evenness (DAPI is always checked) | `2` |
+| `--no_staining_qc` | Skip the end-of-run staining QC | off (runs) |
 
 The remaining `run_full_pipeline.py` flags are the union of the three
 individual scripts' flags below, applied per-image as it chains them
@@ -530,7 +533,15 @@ cut 3796's drops from 9.1% to 2.6% while every RBC catch in 1836, 2006 and
 review). Without the gate, real but dimmer nuclei with bright punctate or
 granular signal (which scores high on cross-channel correlation) were dropped
 too: 25% of 3796, largely DLL3-rich cells, vs 9% gated, while 1836's RBC-packed
-vessel was removed either way. Cells confidently called `rbc` are dropped
+vessel was removed either way. A **neighbourhood rule** then catches RBCs that
+slip past the per-cell call inside a packed vessel: any remaining cell with at
+least 3 other cells within 20 µm, at least half of them dropped as `rbc`, is
+labeled `rbc_neighborhood` and dropped too (`RBC_NEIGHBOR_*` constants). These
+leaked RBCs glow in every channel, so they were being called DLL3+ with very
+high H4AC; the rule removed ~5% of 1836's cells (its DLL3+ H4AC
+median/median 1.076 -> ~1.00), ~2% of 3600's, and well under 2% elsewhere. The
+few nucleated cells it catches sit inside vessel lumens (blood leukocytes).
+Cells confidently called `rbc` (or `rbc_neighborhood`) are dropped
 **before** the marker-channel GMMs are fit, not after -- unlike granule-burden
 dropping (whose "negligible effect on the pooled fit" doesn't hold here),
 leaving RBCs in would shift a channel's threshold for every position sharing
@@ -610,6 +621,42 @@ whole field. The cutoff used is stored per cell as `Cell: Channel N:
 Dot_Threshold`; cached Dot_Density without that column is recomputed.
 `column_used` in `_separation_summary.csv` tells you which column a channel
 actually ended up called on.
+
+### Staining QC (staining_qc.py)
+
+At the end of every `run_full_pipeline.py` run, the tumor's `*_cells.csv`
+files are checked for technically poor staining and the result is printed
+and saved as `staining_qc.csv` in the tumor folder. Cells with nuclear DAPI
+under 25% of the tumor median (RBC ghosts/debris) are ignored.
+
+| Metric | What it catches | Bad if |
+|---|---|---|
+| `chK_nuc_cyto_p90` | Nuclear stain (each `--qc_nuclear_channels` channel) not enriched in nuclei: 90th percentile over cells of nuclear / cytoplasmic mean, so it works for stains in every nucleus (H4AC) and for subset markers (Olig2/Sox9) | low |
+| `dapi_nuc_cyto` | Weak DAPI contrast: median nuclear / cytoplasmic DAPI | low |
+| `crosschannel_corr` | Shared non-specific signal (autofluorescence, background, bleed-through): median `Max_Crosschannel_Pixel_Corr` | high |
+| `chK_field_sd`, `dapi_field_sd` | Patchy or uneven staining: SD across fields of log(median nuclear intensity), for `--qc_uniform_channels` and DAPI only, since subset markers can vary by region for real | high |
+
+Each metric becomes a robust z-score, (value - median) / (1.4826 x MAD), in
+its bad direction, against `REFERENCE` in `staining_qc.py`: the 15-tumor
+DLL3/H4AC batch from Nov 2026. z >= 2 is `warn`, z >= 3 is `flag`, and the
+tumor's status is its worst metric. On that batch it flags 3459 (patchy H4AC,
+z=4.1), 1836 (uneven DAPI z=3.1, cross-channel correlation z=2.3) and 2006
+(cross-channel correlation z=3.1), and warns on 3600 and 3591. These match
+the tumors that looked poorly stained by eye.
+
+A flag is a prompt to look at the images, not an automatic exclusion. If you
+exclude flagged tumors, apply the rule to every group and report the
+all-tumor result alongside. For a new antibody panel or imaging setup,
+re-derive the reference rather than reusing this batch's:
+
+```bash
+python staining_qc.py --input_dirs DIR1 DIR2 ... --labels T1 T2 ... \
+    --batch_reference --print_reference --output_csv staining_qc_batch.csv
+```
+
+`--batch_reference` scores the given tumors against each other;
+`--print_reference` prints a `REFERENCE` dict you can paste into
+`staining_qc.py`.
 
 ### compare_intensity_by_call.py
 

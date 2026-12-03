@@ -387,6 +387,58 @@ RBC_BURDEN_COLUMNS = ("dapi", "area", "corr")
 # 3796's drops to 2.6%.
 RBC_DAPI_MAX_FRACTION_OF_MEDIAN = 0.25
 
+# Neighbourhood rule: a cell that survives the per-cell RBC call but sits in a
+# neighbourhood that is mostly dropped RBCs is excluded too (rbc_call =
+# 'rbc_neighborhood'). Inside a packed vessel some RBCs miss the per-cell call
+# (clumped RBCs merge into bigger "cells", or their DAPI ghost is a little
+# brighter); they glow in every channel, so they got called DLL3+ with very high
+# H4AC and inflated 1836 (median/median DLL3+ H4AC 1.076 -> 0.996 with this rule).
+# Within RBC_NEIGHBOR_RADIUS_UM of the cell's centroid, at least
+# RBC_NEIGHBOR_MIN_COUNT other cells must exist and at least
+# RBC_NEIGHBOR_FRACTION of them must be dropped RBCs. On the 15-tumor batch this
+# excluded 5.1% of 1836's kept cells, 2.1% of 3600's, and <=2% everywhere else;
+# the few nucleated cells it catches sit inside vessel lumens (blood leukocytes).
+RBC_NEIGHBOR_RADIUS_UM = 20.0
+RBC_NEIGHBOR_FRACTION = 0.5
+RBC_NEIGHBOR_MIN_COUNT = 3
+
+
+def flag_rbc_neighborhood(df, is_rbc, group_col=None, x_col="Centroid_X_um", y_col="Centroid_Y_um",
+                          radius_um=RBC_NEIGHBOR_RADIUS_UM, min_fraction=RBC_NEIGHBOR_FRACTION,
+                          min_count=RBC_NEIGHBOR_MIN_COUNT):
+    """
+    Boolean array: True for non-RBC cells whose neighbourhood (other cells within
+    radius_um, same image) is at least min_fraction RBCs, with at least min_count
+    neighbours. group_col separates images when df pools several positions, since
+    centroids from different positions share one coordinate frame. Returns all
+    False when centroids are missing.
+    """
+    from scipy.spatial import cKDTree
+    is_rbc = np.asarray(is_rbc, dtype=bool)
+    flag = np.zeros(len(df), dtype=bool)
+    if x_col not in df.columns or y_col not in df.columns or not is_rbc.any():
+        return flag
+    groups = df[group_col].values if group_col is not None and group_col in df.columns else np.zeros(len(df))
+    xy_all = df[[x_col, y_col]].astype(float).values
+    for g in pd.unique(groups):
+        idx = np.flatnonzero(groups == g)
+        rbc = is_rbc[idx]
+        if not rbc.any():
+            continue
+        xy = xy_all[idx]
+        ok = np.isfinite(xy).all(axis=1)
+        if ok.sum() < 2:
+            continue
+        tree = cKDTree(xy[ok])
+        sub_idx, sub_rbc = idx[ok], rbc[ok]
+        for i, nb in enumerate(tree.query_ball_point(xy[ok], radius_um)):
+            if sub_rbc[i]:
+                continue
+            nb = [j for j in nb if j != i]
+            if len(nb) >= min_count and sub_rbc[nb].mean() >= min_fraction:
+                flag[sub_idx[i]] = True
+    return flag
+
 
 def _rbc_composite_z(df, dapi_col, area_col="Cell: Area", corr_col="Max_Crosschannel_Pixel_Corr",
                       norm=None):
@@ -546,7 +598,7 @@ def fit_pooled_rbc_model(csv_paths, dapi_channel, dapi_compartment="Nucleus",
         "area_col": area_col, "corr_col": corr_col,
         "pos_thresh": pos_thresh, "neg_thresh": neg_thresh,
     }
-    scored, _ = drop_rbc_cells(pooled, model, drop=False)
+    scored, _ = drop_rbc_cells(pooled, model, drop=False, neighborhood=False)
     n_composite = int((scored["rbc_call"] == "rbc").sum() + (scored["rbc_call"] == "rbc_like_nucleated").sum())
     n_rbc = int((scored["rbc_call"] == "rbc").sum())
     print(f"  Pooled RBC-burden model (across {len(csv_paths)} position(s), {len(pooled)} cells): "
@@ -557,7 +609,7 @@ def fit_pooled_rbc_model(csv_paths, dapi_channel, dapi_compartment="Nucleus",
     return model
 
 
-def drop_rbc_cells(df, model, drop=True):
+def drop_rbc_cells(df, model, drop=True, group_col=None, neighborhood=True):
     """
     Classifies df's cells against a pooled RBC-burden model (from
     fit_pooled_rbc_model(); None skips this entirely, e.g. older data
@@ -568,6 +620,9 @@ def drop_rbc_cells(df, model, drop=True):
     near-background component AND below 'dapi_max_for_drop' (see
     RBC_DAPI_MAX_FRACTION_OF_MEDIAN); otherwise it's relabeled
     'rbc_like_nucleated' and kept.
+    Remaining cells whose neighbourhood is mostly 'rbc' cells are then called
+    'rbc_neighborhood' and dropped too (see flag_rbc_neighborhood();
+    group_col names the per-image column when df pools several positions).
     Cells called 'ambiguous' are kept either way, same spirit as marker-
     channel calling's ambiguous zone -- only a confident call acts on
     anything. Always adds 'rbc_probability'/'rbc_call' columns when a model
@@ -598,11 +653,14 @@ def drop_rbc_cells(df, model, drop=True):
         if dapi_max is not None and np.isfinite(dapi_max):
             near_bg &= (dapi < dapi_max).values
         call = np.where((call == "rbc") & ~near_bg, "rbc_like_nucleated", call)
+    if neighborhood:
+        near_rbc = flag_rbc_neighborhood(df, call == "rbc", group_col=group_col)
+        call = np.where(near_rbc, "rbc_neighborhood", call)
     df["rbc_probability"] = p_rbc
     df["rbc_call"] = call
     if not drop:
         return df, 0
-    is_rbc = call == "rbc"
+    is_rbc = np.isin(call, ("rbc", "rbc_neighborhood"))
     n_dropped = int(is_rbc.sum())
     if n_dropped:
         df = df.loc[~is_rbc].reset_index(drop=True)
@@ -1012,6 +1070,7 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
         except Exception as e:
             print(f"  Skipping {p} while pooling for GMM fitting: {e}")
             continue
+        frame["_pool_src"] = len(frames)
         frames.append(frame)
         kept_csv_paths.append(p)
         kept_label_paths.append(label_mask_paths[i] if label_mask_paths is not None else None)
@@ -1023,10 +1082,11 @@ def fit_pooled_gmms(csv_paths, channels, compartment_by_channel, stat_by_channel
 
     pooled_rbc_model = fit_pooled_rbc_model(kept_csv_paths, dapi_channel) if dapi_channel is not None else None
     if pooled_rbc_model is not None:
-        pooled, n_dropped = drop_rbc_cells(pooled, pooled_rbc_model, drop=rbc_drop)
+        pooled, n_dropped = drop_rbc_cells(pooled, pooled_rbc_model, drop=rbc_drop, group_col="_pool_src")
         if rbc_drop and n_dropped:
-            print(f"  Dropped {n_dropped}/{n_dropped + len(pooled)} pooled cells called 'rbc' "
+            print(f"  Dropped {n_dropped}/{n_dropped + len(pooled)} pooled cells called 'rbc' or 'rbc_neighborhood' "
                   f"before fitting marker-channel GMMs")
+    pooled = pooled.drop(columns="_pool_src")
     kept_rows = pooled.pop("_pool_row").values
 
     on_demand_fn = _make_pooled_on_demand_fn(
@@ -1185,7 +1245,7 @@ def run(csv_path, image_path, compartment, stat,
     n_before_rbc = len(df)
     df, n_rbc_dropped = drop_rbc_cells(df, rbc_model, drop=rbc_drop)
     if n_rbc_dropped:
-        print(f"{name}: dropped {n_rbc_dropped}/{n_before_rbc} cells called 'rbc' "
+        print(f"{name}: dropped {n_rbc_dropped}/{n_before_rbc} cells called 'rbc' or 'rbc_neighborhood' "
               f"(red-blood-cell/debris contamination) -- excluded from positivity calling, "
               f"overlays, and CSV output entirely")
 
